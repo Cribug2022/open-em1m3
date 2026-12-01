@@ -1,0 +1,18 @@
+# Large firmware binaries & SD card images (never commit vendor blobs)
+*.BIN
+*.bin
+*.img
+stock/
+build/
+scratch/
+
+# Cloned upstream reference repositories
+E-M1-Miii/
+oly_fw_analysis/
+om-emu/
+om-c-firmware/
+
+# Python caches
+__pycache__/
+*.pyc
+.venv/
