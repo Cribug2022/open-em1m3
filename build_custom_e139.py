@@ -209,7 +209,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
            and restores 100% stock dial control with zero lockup.
     """
     SYSTIM_PTR = 0x60041ae8   # E139 uITRON KCB[0]+36 -> pointer to live 1ms SYSTIM_LO
-    DEADLINE_VA = 0x60247480  # Writable DRAM word inside loader_bank1 cave
+    DEADLINE_OFF = 124        # 0x7c: unused 4B-aligned slot inside 16KB uncached QSC4 RAM struct (0xa1xxxxxx)
     TIMEOUT_MS = 3000         # 3.0s auto-exit timeout
 
     # --- 1. Fix H1 left-tab preview blank row (sibling 0x13ce H1 group descriptors) ---
@@ -232,9 +232,6 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     code_cave_off = 0x607f1b00 - BASE
     check(all(b == 0xFF for b in img[code_cave_off:code_cave_off + 0x260]),
           "PRE_BLOB_A code cave 0x607f1b00..0x607f1d60 is not free 0xFF")
-
-    # Zero-initialize deadline_ms @ 0x60247480
-    img[DEADLINE_VA - BASE:DEADLINE_VA - BASE + 4] = b"\x00\x00\x00\x00"
 
     labels = _derive_slot_labels(quasi_cfg)
 
@@ -277,7 +274,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     s_exit += _jmp32(va_exit + len(s_exit), 0x613a03dc)
     place_stub(va_exit, s_exit, 0x20)
 
-    # (b) key_down_select @ 0x607f1b20 (bit5=held debounce; enter 3s select mode or toggle ON/OFF)
+    # (b) key_down_select @ 0x607f1b20 (S9-style: press enters 3s select & auto-ON if OFF; press again toggles ON/OFF)
     va_kdn = 0x607f1b20
     s_kdn = bytearray()
     s_kdn += b"\xf8\x40\x1c"                                # MOVBU (28, a0), d0
@@ -285,13 +282,14 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     b_ign = len(s_kdn); s_kdn += b"\xc9\x00"                # BNE ignore_repeat
     s_kdn += b"\xfc\xa1" + struct.pack("<I", SYSTIM_PTR)    # MOV (0x60041ae8), a1
     s_kdn += b"\x79"                                        # MOV (a1), d2 (now_ms)
-    s_kdn += b"\xfc\xa5" + struct.pack("<I", DEADLINE_VA)   # MOV (0x60247480), d1 (deadline)
+    s_kdn += bytes([0xf8, 0x04, DEADLINE_OFF])              # MOV (124, a0), d1 (deadline in uncached QSC4 RAM)
     s_kdn += b"\x88"                                        # MOV d2, d0
     s_kdn += b"\xf1\x04"                                    # SUB d1, d0 (now_ms - deadline)
-    bge_pos = len(s_kdn); s_kdn += b"\xc2\x00"              # BGE enter_select
+    bge_pos = len(s_kdn); s_kdn += b"\xc2\x00"              # BGE enter_select (expired -> enter select)
     s_kdn += b"\xf8\x40\x1c"                                # MOVBU (28, a0), d0
-    s_kdn += b"\xf8\xec\x40"                                # BTST 64, d0
+    s_kdn += b"\xf8\xec\x40"                                # BTST 64, d0 (already in select mode?)
     beq_pos = len(s_kdn); s_kdn += b"\xc8\x00"              # BEQ enter_select
+    # Already in select mode: toggle ON/OFF (force OFF if bank has 0 looks)
     s_kdn += b"\xf8\x24\x08"                                # MOV (8, a0), a1
     s_kdn += b"\xf8\x45\x24"                                # MOVBU (36, a1), d1
     s_kdn += b"\xa5\x00"                                    # CMP 0, d1
@@ -302,12 +300,18 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     s_kdn += b"\xf8\xe0\xef"                                # AND -17, d0
     bra_f2 = len(s_kdn); s_kdn += b"\xca\x00"               # BRA finish_select
     enter_select = len(s_kdn)
+    # S9-style entry: if bank has looks, auto-enable LUT (restores last slot / slot 1) so user sees film live!
     s_kdn += b"\xf8\x40\x1c"                                # MOVBU (28, a0), d0
+    s_kdn += b"\xf8\x24\x08"                                # MOV (8, a0), a1
+    s_kdn += b"\xf8\x45\x24"                                # MOVBU (36, a1), d1
+    s_kdn += b"\xa5\x00"                                    # CMP 0, d1
+    beq_f3 = len(s_kdn); s_kdn += b"\xc8\x00"               # BEQ finish_select (0 looks -> stay OFF)
+    s_kdn += b"\xf8\xe4\x10"                                # OR 16, d0 (auto-ON!)
     finish_select = len(s_kdn)
     s_kdn += b"\xf8\xe4\xe0"                                # OR -32, d0 (0xE0 = init + select + held)
     s_kdn += b"\xf8\x50\x1c"                                # MOVBU d0, (28, a0)
     s_kdn += b"\xfa\xc2" + struct.pack("<H", TIMEOUT_MS)    # ADD 3000, d2
-    s_kdn += b"\xfc\x89" + struct.pack("<I", DEADLINE_VA)   # MOV d2, (0x60247480)
+    s_kdn += bytes([0xf8, 0x18, DEADLINE_OFF])              # MOV d2, (124, a0) (uncached QSC4 RAM)
     s_kdn += b"\xf8\x44\x1d"                                # MOVBU (29, a0), d1
     s_kdn += b"\xf8\xe5\x01"                                # OR 1, d1
     s_kdn += b"\xf8\x54\x1d"                                # MOVBU d1, (29, a0)
@@ -319,6 +323,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     s_kdn[beq_f0 + 1] = force_off - beq_f0
     s_kdn[bra_f1 + 1] = finish_select - bra_f1
     s_kdn[bra_f2 + 1] = finish_select - bra_f2
+    s_kdn[beq_f3 + 1] = finish_select - beq_f3
     place_stub(va_kdn, s_kdn, 0x60)
 
     # (b2) key_up_clear @ 0x607f1d38 (clears ONLY bit5 physical held flag, keeps bit6 select mode)
@@ -343,7 +348,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
         b_st = len(g); g += b"\xc8\x00"                     # BEQ to_stock
         g += b"\xfc\xa1" + struct.pack("<I", SYSTIM_PTR)    # MOV (0x60041ae8), a1
         g += b"\x71"                                        # MOV (a1), d0
-        g += b"\xfc\xa5" + struct.pack("<I", DEADLINE_VA)   # MOV (0x60247480), d1
+        g += bytes([0xf8, 0x04, DEADLINE_OFF])              # MOV (124, a0), d1 (uncached QSC4 RAM)
         g += b"\xf1\x04"                                    # SUB d1, d0
         b_ok = len(g); g += b"\xc0\x00"                     # BLT is_active
         g += b"\xf8\x44\x1c"                                # MOVBU (28, a0), d1
@@ -405,7 +410,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     s_st += b"\xfc\xa1" + struct.pack("<I", SYSTIM_PTR)     # MOV (0x60041ae8), a1
     s_st += b"\x71"                                         # MOV (a1), d0
     s_st += b"\xfa\xc0" + struct.pack("<H", TIMEOUT_MS)     # ADD 3000, d0
-    s_st += b"\xfc\x81" + struct.pack("<I", DEADLINE_VA)    # MOV d0, (0x60247480)
+    s_st += bytes([0xf8, 0x10, DEADLINE_OFF])               # MOV d0, (124, a0) (uncached QSC4 RAM)
     s_st += b"\xf8\x44\x1d"                                 # MOVBU (29, a0), d1
     s_st += b"\xf8\xe5\x01"                                 # OR 1, d1
     s_st += b"\xf8\x54\x1d"                                 # MOVBU d1, (29, a0)
@@ -427,7 +432,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     b_nm1 = len(s_hc); s_hc += b"\xc8\x00"                  # BEQ normal_mode
     s_hc += b"\xfc\xa1" + struct.pack("<I", SYSTIM_PTR)     # MOV (0x60041ae8), a1
     s_hc += b"\x71"                                         # MOV (a1), d0
-    s_hc += b"\xfc\xa5" + struct.pack("<I", DEADLINE_VA)    # MOV (0x60247480), d1
+    s_hc += bytes([0xf8, 0x06, DEADLINE_OFF])               # MOV (124, a2), d1 (uncached QSC4 RAM)
     s_hc += b"\xf1\x04"                                     # SUB d1, d0
     b_sa = len(s_hc); s_hc += b"\xc0\x00"                   # BLT select_active
     s_hc += b"\xf8\xe2\x9f"                                 # AND -97, d2
