@@ -68,25 +68,28 @@ CUSTOM_RECIPES = {
 
 # Curated 8-film simulation pack (Q1..Q8), calibrated for Olympus 12-sector HSL + film toning
 CURATED_FILM_SPEC = [
-    # (recipe key, display name, extra Quasi LUT toning/contrast)
-    ("cl_chrome", "Classic Chrome", {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
-    ("cl_neg",    "Classic Neg",    {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
-    ("ricoh_neg", "Ricoh Neg",      {}),
-    ("ricoh_pos", "Ricoh Pos",      {}),
-    ("portra",    "Portra 400",     {"highlights": {"color": "yellow", "strength": 1}, "blacks": 1, "whites": -1}),
-    ("gold",      "Gold 200",       {"shadows": {"color": "orange-red", "strength": 1}, "highlights": {"color": "yellow", "strength": 2}, "blacks": 1}),
-    ("kchrome",   "Kodachrome 64",  {"shadows": {"color": "blue", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -2, "whites": 1}),
-    ("cinestill", "CineStill 800T", {"shadows": {"color": "blue", "strength": 2}, "highlights": {"color": "orange-red", "strength": 2}}),
+    # (recipe key, display name, menu label, HUD label <=5 chars [0-9A-Z:-], extra toning/contrast)
+    ("cl_chrome", "Classic Chrome", "1:CC",      "1:CC",  {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
+    ("cl_neg",    "Classic Neg",    "2:NC",      "2:NC",  {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
+    ("ricoh_neg", "Ricoh Neg",      "3:GR-Neg",  "3:GRN", {}),
+    ("ricoh_pos", "Ricoh Pos",      "4:GR-Pos",  "4:GRP", {}),
+    ("portra",    "Portra 400",     "5:Portra",  "5:POR", {"highlights": {"color": "yellow", "strength": 1}, "blacks": 1, "whites": -1}),
+    ("gold",      "Gold 200",       "6:Gold200", "6:GLD", {"shadows": {"color": "orange-red", "strength": 1}, "highlights": {"color": "yellow", "strength": 2}, "blacks": 1}),
+    ("kchrome",   "Kodachrome 64",  "7:Koda64",  "7:K64", {"shadows": {"color": "blue", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -2, "whites": 1}),
+    ("cinestill", "CineStill 800T", "8:800T",    "8:80T", {"shadows": {"color": "blue", "strength": 2}, "highlights": {"color": "orange-red", "strength": 2}}),
 ]
 
 # Phase 3 Chinese UI strings (all characters verified against stock E139 Simplified Chinese font!)
 ZH_STRINGS = {
     # (VA, byte_slot_len, expected_stock_utf16_prefix, new_zh_text)
-    "0x7f10_badge": (0x613a0610, 12,  "Q-LUT",     "胶片LUT"),
+    "0x7f10_badge": (0x613a0610, 12,  "Q-LUT",     "Q-LUT"),
     "0x7f11_title": (0x613a061c, 20,  "Quasi LUT", "自定义LUT"),
     "0x7f12_help":  (0x613a0630, 124, "Press: Quasi LUT on / off.\nHold + dial: next / previous look.",
-                     "短按: 开关自定义LUT。\n按住+拨盘: 切换胶片。"),
+                     "短按: 循环切换LUT/关。\n按住+拨盘: 快速切换。"),
 }
+
+# Verified fid=17 Live View bitmap font character set (0x61171d38)
+HUD_FID17_CHARS = set("0123456789-:ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
 
 def check(cond, msg):
@@ -154,6 +157,213 @@ def apply_zh_localization(img, plains, log=print):
     img[opt0_off:opt0_off + 12] = new_opt0_desc
     log("  [ZH] H1 Menu option 0 @ 0x602458e8: type=5 'Off' -> type=4 sid=0x00bf (native '关'/'Off')")
 
+    # 4. Set H1 Quasi LUT row help text (+0x10 @ 0x60245a9c) to StringID 0x7f12
+    help_off = 0x60245a9c - BASE
+    old_help_desc = bytes.fromhex("05000000e6582460")
+    new_help_desc = bytes.fromhex("0400127f48732961")
+    check(bytes(img[help_off:help_off + 8]) == old_help_desc, "Quasi LUT H1 help descriptor mismatch")
+    img[help_off:help_off + 8] = new_help_desc
+    log("  [ZH] H1 Menu row help @ 0x60245a9c: type=5 '' -> type=4 sid=0x7f12")
+
+
+def _jmp32(pc, target):
+    return b"\xdc" + struct.pack("<i", target - pc)
+
+
+def _call32(pc, target, regs, imm):
+    return b"\xdd" + struct.pack("<i", target - pc) + bytes([regs, imm])
+
+
+def _derive_slot_labels(quasi_cfg):
+    """Return 8 (menu_ascii_label, hud_fid17_label) pairs for slots 1..8."""
+    defaults = [(spec[2], spec[3]) for spec in CURATED_FILM_SPEC]
+    profiles = quasi_cfg.get("profiles") or []
+    by_title = {spec[1]: (spec[2], spec[3]) for spec in CURATED_FILM_SPEC}
+    labels = []
+    for i in range(8):
+        if i < len(profiles):
+            title = str(profiles[i].get("name", "")).strip()
+            if title in by_title:
+                labels.append(by_title[title])
+                continue
+            # Custom .cube file: sanitize for menu (<=13 ASCII chars) and HUD (<=5 fid=17 chars)
+            clean_menu = "".join(c for c in title if 32 <= ord(c) < 127)[:11] or f"LUT{i+1}"
+            clean_hud = "".join(c for c in title.upper() if c in HUD_FID17_CHARS)[:3] or f"L{i+1}"
+            labels.append((f"{i+1}:{clean_menu}", f"{i+1}:{clean_hud}"))
+        else:
+            labels.append(defaults[i])
+    return labels
+
+
+def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
+    """Apply 4 UX fixes/enhancements for Quasi LUT (verified in om-emu):
+      1. Fix H1 left-tab preview blank row (patch sibling 0x13ce descriptors 0x611b3aac & 0x6120b17c).
+      2. Replace Q1..Q8 menu labels with film names (e.g. '1:CC'..'6:Gold200'..'8:800T').
+      3. Fix missing slot 6/8 & yellow tofu in EVF/LCD HUD: switch widget font fid=25 -> fid=17
+         and display crisp 4-5 char film badges ('1:CC'..'6:GLD'..'8:80T'), restoring fid=25 on hide.
+      4. Simplify custom button to one-handed short-press cycling (OFF -> 1..8 -> OFF) while
+         preserving Hold+Dial fast jump and never hijacking stock aperture/shutter dials.
+    """
+    # --- 1. Fix H1 left-tab preview blank row (sibling 0x13ce H1 group descriptors) ---
+    sibling_h1 = [
+        (0x611b3aac, bytes.fromhex("ce13060004007d0b38c51a6154341b6190fd1a61"),
+                     bytes.fromhex("ce13070004007d0b38c51a61d859246090fd1a61")),
+        (0x6120b17c, bytes.fromhex("ce13060004007d0b5858206124ab206140742061"),
+                     bytes.fromhex("ce13070004007d0b58582061d859246040742061")),
+    ]
+    for va, old_b, new_b in sibling_h1:
+        off = va - BASE
+        check(bytes(img[off:off + len(old_b)]) == old_b, f"H1 sibling group mismatch @ 0x{va:08x}")
+        img[off:off + len(new_b)] = new_b
+    log("  [UX] H1 left-tab preview fixed (patched sibling 0x13ce descriptors 0x611b3aac & 0x6120b17c)")
+
+    # --- Verify free cave 0x60247220..0x602473a0 (inside loader_bank1=0x602474c0) is 0xFF ---
+    cave_va = 0x60247220
+    cave_len = 0x180
+    cave_off = cave_va - BASE
+    check(all(b == 0xFF for b in img[cave_off:cave_off + cave_len]),
+          f"UX cave 0x{cave_va:08x}..0x{cave_va + cave_len:08x} is not free 0xFF")
+
+    labels = _derive_slot_labels(quasi_cfg)
+
+    # --- 2. Menu ASCII labels @ 0x60247220 (8 x 16B) & opt[1..8] descriptors @ 0x602458f4 ---
+    menu_str_base = 0x60247220
+    for i, (menu_lbl, _) in enumerate(labels):
+        enc = menu_lbl.encode("ascii") + b"\x00"
+        check(len(enc) <= 16, f"Menu label too long: {menu_lbl!r}")
+        str_va = menu_str_base + i * 16
+        img[str_va - BASE:str_va - BASE + len(enc)] = enc
+        # opt[i+1] descriptor is at 0x602458e8 + (i+1)*12: {u32 val, u32 type=5, u32 ptr}
+        desc_off = (0x602458e8 + (i + 1) * 12) - BASE
+        val, typ, old_ptr = struct.unpack_from("<3I", img, desc_off)
+        check(val == i + 1 and typ == 5, f"Unexpected opt[{i+1}] descriptor: val={val} typ={typ}")
+        struct.pack_into("<I", img, desc_off + 8, str_va)
+    log(f"  [UX] H1 Menu slot names @ 0x{menu_str_base:08x}: {', '.join(m for m, _ in labels)}")
+
+    # --- 3. EVF/LCD HUD UTF-16LE labels @ 0x602472a0 (8 x 16B, <=5 chars, fid=17) ---
+    hud_str_base = 0x602472a0
+    for i, (_, hud_lbl) in enumerate(labels):
+        check(1 <= len(hud_lbl) <= 5, f"HUD label must be 1..5 chars (widget capacity=5): {hud_lbl!r}")
+        check(all(c in HUD_FID17_CHARS for c in hud_lbl), f"Invalid fid=17 char in HUD label: {hud_lbl!r}")
+        enc = hud_lbl.encode("utf-16le") + b"\x00\x00"
+        check(len(enc) <= 16, f"HUD label UTF-16 overflow: {hud_lbl!r}")
+        str_va = hud_str_base + i * 16
+        img[str_va - BASE:str_va - BASE + len(enc)] = enc
+
+    # Assemble HUD set stub @ 0x60247320 (sets fid=17, computes HUD_STR_BASE + d2*16 -> (12,SP))
+    hud_set_va = 0x60247320
+    hud_set = bytearray()
+    hud_set += b"\x80\x11"                                  # MOV 17, d0
+    hud_set += b"\xfa\x73\x80\x00"                          # MOVHU d0, (128, a3)
+    hud_set += b"\x88"                                      # MOV d2, d0
+    hud_set += b"\xf8\xc0\x04"                              # ASL 4, d0
+    hud_set += b"\xfc\xdc" + struct.pack("<I", hud_str_base)  # MOV hud_str_base, a0
+    hud_set += b"\xf1\x50"                                  # ADD a0, d0
+    hud_set += b"\x42\x0c"                                  # MOV d0, (12, SP)
+    hud_set += _jmp32(hud_set_va + len(hud_set), 0x61640776)
+    check(len(hud_set) <= 0x20, f"hud_set stub too large: {len(hud_set)}")
+    img[hud_set_va - BASE:hud_set_va - BASE + len(hud_set)] = hud_set
+
+    # Assemble HUD restore stub @ 0x60247340 (restores fid=25 on hide, calls 0x60ead618)
+    hud_rst_va = 0x60247340
+    hud_rst = bytearray()
+    hud_rst += b"\x80\x19"                                  # MOV 25, d0
+    hud_rst += b"\xfa\x73\x80\x00"                          # MOVHU d0, (128, a3)
+    hud_rst += b"\x00"                                      # CLR d0
+    hud_rst += b"\x9c"                                      # MOV a3, a0
+    hud_rst += _call32(hud_rst_va + len(hud_rst), 0x60ead618, 0xE0, 0x10)
+    hud_rst += _jmp32(hud_rst_va + len(hud_rst), 0x616407ee)
+    check(len(hud_rst) <= 0x20, f"hud_rst stub too large: {len(hud_rst)}")
+    img[hud_rst_va - BASE:hud_rst_va - BASE + len(hud_rst)] = hud_rst
+
+    # Patch sd_ind sites:
+    # (a) Widen HUD widget width d3 from 48 (0x30) to 112 (0x70) for both TFT & EVF branches
+    for w_va in (0x61640752, 0x6164075d):
+        off = w_va - BASE
+        check(bytes(img[off:off + 2]) == b"\x8f\x30", f"sd_ind width MOV 48,d3 mismatch @ 0x{w_va:08x}")
+        img[off:off + 2] = b"\x8f\x70"  # MOV 112, d3
+    # (b) Hook 0x61640767..0x61640775 (15B) -> JMP hud_set_va + 10 NOPs
+    old_qbuild = bytes.fromhex("8051f8930c882831f8930e00f89310")
+    off_qb = 0x61640767 - BASE
+    check(bytes(img[off_qb:off_qb + 15]) == old_qbuild, "sd_ind Q1..Q8 builder mismatch @ 0x61640767")
+    img[off_qb:off_qb + 15] = _jmp32(0x61640767, hud_set_va) + b"\xcb" * 10
+    # (c) Replace 0x61640796..0x61640798 ('MOV SP,a1; ADD 12,a1') with 'MOV (12,SP),a1; NOP'
+    off_ld = 0x61640796 - BASE
+    check(bytes(img[off_ld:off_ld + 3]) == b"\x3d\x21\x0c", "sd_ind string ptr load mismatch @ 0x61640796")
+    img[off_ld:off_ld + 3] = b"\x5d\x0c\xcb"
+    # (d) Hook hide restore 0x616407e5..0x616407ed (9B) -> JMP hud_rst_va + 4 NOPs
+    old_hide = bytes.fromhex("009cdd31ce86ffe010")
+    off_hd = 0x616407e5 - BASE
+    check(bytes(img[off_hd:off_hd + 9]) == old_hide, "sd_ind hide sequence mismatch @ 0x616407e5")
+    img[off_hd:off_hd + 9] = _jmp32(0x616407e5, hud_rst_va) + b"\xcb" * 4
+    log(f"  [UX] EVF/LCD HUD fixed (fid=25->17, width=48->112px): {', '.join(h for _, h in labels)}")
+
+    # --- 4. One-button short-press cycling @ 0x60247360 (OFF -> 1..8 -> OFF) ---
+    btn_va = 0x60247360
+    btn = bytearray()
+    btn += b"\xf8\xec\x10"                                  # BTST 16, d0 (currently ON?)
+    btn += b"\xc9\x0d"                                      # BNE is_on (+13 -> btn_va + 0x10)
+    btn += b"\xf8\xe0\xf0"                                  # AND -16, d0 (clear slot bits)
+    btn += b"\xf8\xe4\x90"                                  # OR -112, d0 (init + ON, slot 0)
+    btn += _jmp32(btn_va + len(btn), 0x613a0458)
+    # is_on:
+    btn += b"\x82"                                          # MOV d0, d2
+    btn += b"\xf8\xe2\x0f"                                  # AND 15, d2 (slot 0..7)
+    btn += b"\x48"                                          # INC d2 (slot + 1)
+    btn += b"\xa6"                                          # CMP d1, d2 (slot+1 - count)
+    btn += b"\xc0\x0d"                                      # BLT next_slot (+13)
+    btn += b"\xf8\xe0\xe0"                                  # AND -32, d0 (OFF + clear slot)
+    btn += b"\xf8\xe4\x80"                                  # OR -128, d0 (keep init)
+    btn += _jmp32(btn_va + len(btn), 0x613a0458)
+    # next_slot:
+    btn += b"\xf8\xe0\xf0"                                  # AND -16, d0 (clear old slot)
+    btn += b"\xe8"                                          # ADD d2, d0 (set new slot)
+    btn += _jmp32(btn_va + len(btn), 0x613a0458)
+    check(len(btn) <= 0x40, f"btn_cyc stub too large: {len(btn)}")
+    img[btn_va - BASE:btn_va - BASE + len(btn)] = btn
+
+    # Hook ui_cave short-press release @ 0x613a044f (6B: XOR 0x10,d0; BRA +5) -> JMP btn_va + NOP
+    off_btn = 0x613a044f - BASE
+    check(bytes(img[off_btn:off_btn + 6]) == bytes.fromhex("fae81000ca05"),
+          "ui_cave short-press toggle mismatch @ 0x613a044f")
+    img[off_btn:off_btn + 6] = _jmp32(0x613a044f, btn_va) + b"\xcb"
+    log("  [UX] Custom button short-press -> one-button cycle (OFF -> 1..8 -> OFF); Hold+Dial preserved")
+
+
+def write_om_emu_patch_json(stock_bytes, stock_img, patched_img, out_path, log=print):
+    """Export expanded runtime diff as om-emu format-1 mods.json for simulator verification."""
+    edits = []
+    raw_edits = []
+    n = len(stock_img)
+    i = 0
+    while i < n:
+        if stock_img[i] != patched_img[i]:
+            j = i + 1
+            while j < n and patched_img[j] != stock_img[j]:
+                j += 1
+            va = BASE + i
+            chunk = bytes(patched_img[i:j])
+            edits.append([0, f"0x{va:08x}", chunk.hex()])
+            raw_edits.append((0, va, chunk))
+            i = j
+        else:
+            i += 1
+    patch_doc = {
+        "format": 1,
+        "firmware": {
+            "name": "OLY_E_139_1600_0000_0000.BIN",
+            "sha256": hashlib.sha256(stock_bytes).hexdigest(),
+            "size": len(stock_bytes),
+        },
+        "mods": [{
+            "id": "custom_e139",
+            "stock_sha256": modcore.stock_digest(stock_img, raw_edits),
+            "edits": edits,
+        }],
+    }
+    Path(out_path).write_text(json.dumps(patch_doc), encoding="utf-8")
+    log(f"  Exported om-emu overlay ({len(edits)} edits) to {out_path}")
+
 
 def load_source_a_edits(mods_path, ids=("iso_auto_low", "stack_any_lens")):
     """Load pre-assembled, camera-verified Source A edits from E-M1-Miii/builder/mods.json."""
@@ -172,7 +382,7 @@ def build_curated_film_cfg(log=print):
     import looks_library
 
     profiles = []
-    for key, title, extra in CURATED_FILM_SPEC:
+    for key, title, _menu_lbl, _hud_lbl, extra in CURATED_FILM_SPEC:
         if key in CUSTOM_RECIPES:
             lk = CUSTOM_RECIPES[key]
             rec = {
@@ -308,7 +518,8 @@ def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_ba
     check(all(b["stored"] == b["calc"] for b in blocks), "Stock firmware has a bad block checksum")
 
     main_raw = blocks[0]["plain"]
-    img = bytearray(modcore.runtime_image(main_raw))
+    stock_img = modcore.runtime_image(main_raw)
+    img = bytearray(stock_img)
     plains = [bytearray(b["plain"]) for b in blocks]
     owner = {}
 
@@ -350,8 +561,15 @@ def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_ba
         log("4. Injecting Simplified Chinese UI localization (verified against stock CHS font)...")
         apply_zh_localization(img, plains, log=log)
 
+    log("4b. Applying Quasi LUT UX enhancements (H1 preview, film names, HUD fid=17, 1-button cycle)...")
+    apply_lut_ux_enhancements(img, quasi_cfg, log=log)
+
     log("5. Recompressing Block 0 (Blob A / Blob B) & verifying round-trip...")
     out_main = modcore.rebuild_main(main_raw, img)
+
+    # Export om-emu expanded overlay JSON for direct simulator verification
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    write_om_emu_patch_json(stock_bytes, stock_img, img, output_path.with_suffix(".om_emu_patch.json"), log=log)
 
     log(f"6. Repacking 6 firmware blocks (version=0x{version:04x}) & computing checksums...")
     out = bytearray()
