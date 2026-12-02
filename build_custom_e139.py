@@ -68,15 +68,15 @@ CUSTOM_RECIPES = {
 
 # Curated 8-film simulation pack (Q1..Q8), calibrated for Olympus 12-sector HSL + film toning
 CURATED_FILM_SPEC = [
-    # (recipe key, display name, menu label, HUD label <=5 chars [0-9A-Z:-], extra toning/contrast)
-    ("cl_chrome", "Classic Chrome", "1:CC",      "1:CC",  {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
-    ("cl_neg",    "Classic Neg",    "2:NC",      "2:NC",  {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
-    ("ricoh_neg", "Ricoh Neg",      "3:GR-Neg",  "3:GRN", {}),
-    ("ricoh_pos", "Ricoh Pos",      "4:GR-Pos",  "4:GRP", {}),
-    ("portra",    "Portra 400",     "5:Portra",  "5:POR", {"highlights": {"color": "yellow", "strength": 1}, "blacks": 1, "whites": -1}),
-    ("gold",      "Gold 200",       "6:Gold200", "6:GLD", {"shadows": {"color": "orange-red", "strength": 1}, "highlights": {"color": "yellow", "strength": 2}, "blacks": 1}),
-    ("kchrome",   "Kodachrome 64",  "7:Koda64",  "7:K64", {"shadows": {"color": "blue", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -2, "whites": 1}),
-    ("cinestill", "CineStill 800T", "8:800T",    "8:80T", {"shadows": {"color": "blue", "strength": 2}, "highlights": {"color": "orange-red", "strength": 2}}),
+    # (recipe key, display name, menu label <=19B, HUD normal <=5, HUD select <=5, extra toning/contrast)
+    ("cl_chrome", "Classic Chrome", "1. Classic Chrome", "1:CC",  "-1CC-", {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
+    ("cl_neg",    "Classic Neg",    "2. Classic Neg",    "2:NC",  "-2NC-", {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
+    ("ricoh_neg", "Ricoh Neg",      "3. Ricoh GR-Neg",   "3:GRN", "-3GN-", {}),
+    ("ricoh_pos", "Ricoh Pos",      "4. Ricoh GR-Pos",   "4:GRP", "-4GP-", {}),
+    ("portra",    "Portra 400",     "5. Portra 400",     "5:POR", "-5PR-", {"highlights": {"color": "yellow", "strength": 1}, "blacks": 1, "whites": -1}),
+    ("gold",      "Gold 200",       "6. Gold 200",       "6:GLD", "-6GD-", {"shadows": {"color": "orange-red", "strength": 1}, "highlights": {"color": "yellow", "strength": 2}, "blacks": 1}),
+    ("kchrome",   "Kodachrome 64",  "7. Kodachrome 64",  "7:K64", "-7K6-", {"shadows": {"color": "blue", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -2, "whites": 1}),
+    ("cinestill", "CineStill 800T", "8. CineStill 800T", "8:80T", "-80T-", {"shadows": {"color": "blue", "strength": 2}, "highlights": {"color": "orange-red", "strength": 2}}),
 ]
 
 # Phase 3 Chinese UI strings (all characters verified against stock E139 Simplified Chinese font!)
@@ -85,7 +85,7 @@ ZH_STRINGS = {
     "0x7f10_badge": (0x613a0610, 12,  "Q-LUT",     "Q-LUT"),
     "0x7f11_title": (0x613a061c, 20,  "Quasi LUT", "自定义LUT"),
     "0x7f12_help":  (0x613a0630, 124, "Press: Quasi LUT on / off.\nHold + dial: next / previous look.",
-                     "短按: 循环切换LUT/关。\n按住+拨盘: 快速切换。"),
+                     "短按: 选片/开关(转拨盘切换)。\n半按快门或3秒后自动退出。"),
 }
 
 # Verified fid=17 Live View bitmap font character set (0x61171d38)
@@ -175,10 +175,10 @@ def _call32(pc, target, regs, imm):
 
 
 def _derive_slot_labels(quasi_cfg):
-    """Return 8 (menu_ascii_label, hud_fid17_label) pairs for slots 1..8."""
-    defaults = [(spec[2], spec[3]) for spec in CURATED_FILM_SPEC]
+    """Return 8 (menu_ascii_label, hud_normal_label, hud_select_label) triples for slots 1..8."""
+    defaults = [(spec[2], spec[3], spec[4]) for spec in CURATED_FILM_SPEC]
     profiles = quasi_cfg.get("profiles") or []
-    by_title = {spec[1]: (spec[2], spec[3]) for spec in CURATED_FILM_SPEC}
+    by_title = {spec[1]: (spec[2], spec[3], spec[4]) for spec in CURATED_FILM_SPEC}
     labels = []
     for i in range(8):
         if i < len(profiles):
@@ -186,24 +186,32 @@ def _derive_slot_labels(quasi_cfg):
             if title in by_title:
                 labels.append(by_title[title])
                 continue
-            # Custom .cube file: sanitize for menu (<=13 ASCII chars) and HUD (<=5 fid=17 chars)
-            clean_menu = "".join(c for c in title if 32 <= ord(c) < 127)[:11] or f"LUT{i+1}"
+            clean_menu = "".join(c for c in title if 32 <= ord(c) < 127)[:15] or f"LUT {i+1}"
             clean_hud = "".join(c for c in title.upper() if c in HUD_FID17_CHARS)[:3] or f"L{i+1}"
-            labels.append((f"{i+1}:{clean_menu}", f"{i+1}:{clean_hud}"))
+            clean_sel = clean_hud[:2]
+            labels.append((f"{i+1}. {clean_menu}", f"{i+1}:{clean_hud}", f"-{i+1}{clean_sel}-"))
         else:
             labels.append(defaults[i])
     return labels
 
 
 def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
-    """Apply 4 UX fixes/enhancements for Quasi LUT (verified in om-emu):
-      1. Fix H1 left-tab preview blank row (patch sibling 0x13ce descriptors 0x611b3aac & 0x6120b17c).
-      2. Replace Q1..Q8 menu labels with film names (e.g. '1:CC'..'6:Gold200'..'8:800T').
-      3. Fix missing slot 6/8 & yellow tofu in EVF/LCD HUD: switch widget font fid=25 -> fid=17
-         and display crisp 4-5 char film badges ('1:CC'..'6:GLD'..'8:80T'), restoring fid=25 on hide.
-      4. Simplify custom button to one-handed short-press cycling (OFF -> 1..8 -> OFF) while
-         preserving Hold+Dial fast jump and never hijacking stock aperture/shutter dials.
+    """Apply Quasi LUT Mode 3 UX & polished UI (verified in om-emu):
+      1. Fix H1 left-tab preview blank row (sibling 0x13ce descriptors 0x611b3aac & 0x6120b17c).
+      2. Full film names in H1 menu ('1. Classic Chrome'..'8. CineStill 800T').
+      3. Fix missing slot 6/8 & yellow tofu in EVF/LCD HUD (fid=25->17, width=48->112px) with
+         distinct normal ('1:CC'..'8:80T') vs select-mode ('-OFF-', '-1CC-'..'-80T-') styling.
+      4. Mode 3 (Olympus-ISO-style) switching:
+         - Short-press custom button: enter 3s select mode (no holding needed!).
+         - Turn front/rear dial in select mode: freely step OFF <-> 1..8 <-> OFF, resets 3s timer.
+         - Short-press again in select mode: 1-click ON/OFF toggle (preserves last slot).
+         - Half-press shutter (S1) / any other key / 3s timeout: immediately exits select mode
+           and restores 100% stock dial control with zero lockup.
     """
+    SYSTIM_PTR = 0x60041ae8   # E139 uITRON KCB[0]+36 -> pointer to live 1ms SYSTIM_LO
+    DEADLINE_VA = 0x60247480  # Writable DRAM word inside loader_bank1 cave
+    TIMEOUT_MS = 3000         # 3.0s auto-exit timeout
+
     # --- 1. Fix H1 left-tab preview blank row (sibling 0x13ce H1 group descriptors) ---
     sibling_h1 = [
         (0x611b3aac, bytes.fromhex("ce13060004007d0b38c51a6154341b6190fd1a61"),
@@ -217,117 +225,325 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
         img[off:off + len(new_b)] = new_b
     log("  [UX] H1 left-tab preview fixed (patched sibling 0x13ce descriptors 0x611b3aac & 0x6120b17c)")
 
-    # --- Verify free cave 0x60247220..0x602473a0 (inside loader_bank1=0x602474c0) is 0xFF ---
-    cave_va = 0x60247220
-    cave_len = 0x180
-    cave_off = cave_va - BASE
-    check(all(b == 0xFF for b in img[cave_off:cave_off + cave_len]),
-          f"UX cave 0x{cave_va:08x}..0x{cave_va + cave_len:08x} is not free 0xFF")
+    # --- Verify free string/RAM cave (0x60247220..0x60247490) and code cave (0x607f1b00..0x607f1d60) ---
+    str_cave_off = 0x60247220 - BASE
+    check(all(b == 0xFF for b in img[str_cave_off:str_cave_off + 0x270]),
+          "String/RAM cave 0x60247220..0x60247490 is not free 0xFF")
+    code_cave_off = 0x607f1b00 - BASE
+    check(all(b == 0xFF for b in img[code_cave_off:code_cave_off + 0x260]),
+          "PRE_BLOB_A code cave 0x607f1b00..0x607f1d60 is not free 0xFF")
+
+    # Zero-initialize deadline_ms @ 0x60247480
+    img[DEADLINE_VA - BASE:DEADLINE_VA - BASE + 4] = b"\x00\x00\x00\x00"
 
     labels = _derive_slot_labels(quasi_cfg)
 
-    # --- 2. Menu ASCII labels @ 0x60247220 (8 x 16B) & opt[1..8] descriptors @ 0x602458f4 ---
+    # --- 2. Full menu ASCII labels @ 0x60247220 (8 x 20B) & opt[1..8] descriptors @ 0x602458f4 ---
     menu_str_base = 0x60247220
-    for i, (menu_lbl, _) in enumerate(labels):
+    for i, (menu_lbl, _, _) in enumerate(labels):
         enc = menu_lbl.encode("ascii") + b"\x00"
-        check(len(enc) <= 16, f"Menu label too long: {menu_lbl!r}")
-        str_va = menu_str_base + i * 16
+        check(len(enc) <= 20, f"Menu label too long (>19 chars): {menu_lbl!r}")
+        str_va = menu_str_base + i * 20
         img[str_va - BASE:str_va - BASE + len(enc)] = enc
-        # opt[i+1] descriptor is at 0x602458e8 + (i+1)*12: {u32 val, u32 type=5, u32 ptr}
         desc_off = (0x602458e8 + (i + 1) * 12) - BASE
-        val, typ, old_ptr = struct.unpack_from("<3I", img, desc_off)
+        val, typ, _old_ptr = struct.unpack_from("<3I", img, desc_off)
         check(val == i + 1 and typ == 5, f"Unexpected opt[{i+1}] descriptor: val={val} typ={typ}")
         struct.pack_into("<I", img, desc_off + 8, str_va)
-    log(f"  [UX] H1 Menu slot names @ 0x{menu_str_base:08x}: {', '.join(m for m, _ in labels)}")
+    log(f"  [UX] H1 Menu full names @ 0x{menu_str_base:08x}: {', '.join(m for m, _, _ in labels)}")
 
-    # --- 3. EVF/LCD HUD UTF-16LE labels @ 0x602472a0 (8 x 16B, <=5 chars, fid=17) ---
-    hud_str_base = 0x602472a0
-    for i, (_, hud_lbl) in enumerate(labels):
-        check(1 <= len(hud_lbl) <= 5, f"HUD label must be 1..5 chars (widget capacity=5): {hud_lbl!r}")
+    # --- 3. EVF/LCD HUD UTF-16LE labels @ 0x602472c0 (17 x 16B: 0..7 normal, 8..15 select, 16 '-OFF-') ---
+    hud_str_base = 0x602472c0
+    hud_all = [h for _, h, _ in labels] + [s for _, _, s in labels] + ["-OFF-"]
+    for idx, hud_lbl in enumerate(hud_all):
+        check(1 <= len(hud_lbl) <= 5, f"HUD label must be 1..5 chars: {hud_lbl!r}")
         check(all(c in HUD_FID17_CHARS for c in hud_lbl), f"Invalid fid=17 char in HUD label: {hud_lbl!r}")
         enc = hud_lbl.encode("utf-16le") + b"\x00\x00"
-        check(len(enc) <= 16, f"HUD label UTF-16 overflow: {hud_lbl!r}")
-        str_va = hud_str_base + i * 16
+        str_va = hud_str_base + idx * 16
         img[str_va - BASE:str_va - BASE + len(enc)] = enc
 
-    # Assemble HUD set stub @ 0x60247320 (sets fid=17, computes HUD_STR_BASE + d2*16 -> (12,SP))
-    hud_set_va = 0x60247320
-    hud_set = bytearray()
-    hud_set += b"\x80\x11"                                  # MOV 17, d0
-    hud_set += b"\xfa\x73\x80\x00"                          # MOVHU d0, (128, a3)
-    hud_set += b"\x88"                                      # MOV d2, d0
-    hud_set += b"\xf8\xc0\x04"                              # ASL 4, d0
-    hud_set += b"\xfc\xdc" + struct.pack("<I", hud_str_base)  # MOV hud_str_base, a0
-    hud_set += b"\xf1\x50"                                  # ADD a0, d0
-    hud_set += b"\x42\x0c"                                  # MOV d0, (12, SP)
-    hud_set += _jmp32(hud_set_va + len(hud_set), 0x61640776)
-    check(len(hud_set) <= 0x20, f"hud_set stub too large: {len(hud_set)}")
-    img[hud_set_va - BASE:hud_set_va - BASE + len(hud_set)] = hud_set
+    # --- 4. Assemble Mode 3 + HUD stubs in PRE_BLOB_A (0x607f1b00..0x607f1d00) ---
+    def place_stub(va, data, max_len):
+        check(len(data) <= max_len, f"Stub @ 0x{va:08x} size {len(data)} > {max_len}")
+        img[va - BASE:va - BASE + len(data)] = data
 
-    # Assemble HUD restore stub @ 0x60247340 (restores fid=25 on hide, calls 0x60ead618)
-    hud_rst_va = 0x60247340
-    hud_rst = bytearray()
-    hud_rst += b"\x80\x19"                                  # MOV 25, d0
-    hud_rst += b"\xfa\x73\x80\x00"                          # MOVHU d0, (128, a3)
-    hud_rst += b"\x00"                                      # CLR d0
-    hud_rst += b"\x9c"                                      # MOV a3, a0
-    hud_rst += _call32(hud_rst_va + len(hud_rst), 0x60ead618, 0xE0, 0x10)
-    hud_rst += _jmp32(hud_rst_va + len(hud_rst), 0x616407ee)
-    check(len(hud_rst) <= 0x20, f"hud_rst stub too large: {len(hud_rst)}")
-    img[hud_rst_va - BASE:hud_rst_va - BASE + len(hud_rst)] = hud_rst
+    # (a) other_key_exit @ 0x607f1b00 (S1/MENU/OK exits select mode & refreshes HUD)
+    va_exit = 0x607f1b00
+    s_exit = bytearray()
+    s_exit += b"\xf8\xe1\x9f"                               # AND -97, d1
+    s_exit += b"\xf8\x54\x1c"                               # MOVBU d1, (28, a0)
+    s_exit += b"\xf8\x44\x1d"                               # MOVBU (29, a0), d1
+    s_exit += b"\xf8\xe5\x01"                               # OR 1, d1
+    s_exit += b"\xf8\x54\x1d"                               # MOVBU d1, (29, a0)
+    s_exit += _jmp32(va_exit + len(s_exit), 0x613a03dc)
+    place_stub(va_exit, s_exit, 0x20)
 
-    # Patch sd_ind sites:
-    # (a) Widen HUD widget width d3 from 48 (0x30) to 112 (0x70) for both TFT & EVF branches
-    for w_va in (0x61640752, 0x6164075d):
-        off = w_va - BASE
-        check(bytes(img[off:off + 2]) == b"\x8f\x30", f"sd_ind width MOV 48,d3 mismatch @ 0x{w_va:08x}")
-        img[off:off + 2] = b"\x8f\x70"  # MOV 112, d3
-    # (b) Hook 0x61640767..0x61640775 (15B) -> JMP hud_set_va + 10 NOPs
-    old_qbuild = bytes.fromhex("8051f8930c882831f8930e00f89310")
-    off_qb = 0x61640767 - BASE
-    check(bytes(img[off_qb:off_qb + 15]) == old_qbuild, "sd_ind Q1..Q8 builder mismatch @ 0x61640767")
-    img[off_qb:off_qb + 15] = _jmp32(0x61640767, hud_set_va) + b"\xcb" * 10
-    # (c) Replace 0x61640796..0x61640798 ('MOV SP,a1; ADD 12,a1') with 'MOV (12,SP),a1; NOP'
-    off_ld = 0x61640796 - BASE
-    check(bytes(img[off_ld:off_ld + 3]) == b"\x3d\x21\x0c", "sd_ind string ptr load mismatch @ 0x61640796")
-    img[off_ld:off_ld + 3] = b"\x5d\x0c\xcb"
-    # (d) Hook hide restore 0x616407e5..0x616407ed (9B) -> JMP hud_rst_va + 4 NOPs
-    old_hide = bytes.fromhex("009cdd31ce86ffe010")
-    off_hd = 0x616407e5 - BASE
-    check(bytes(img[off_hd:off_hd + 9]) == old_hide, "sd_ind hide sequence mismatch @ 0x616407e5")
-    img[off_hd:off_hd + 9] = _jmp32(0x616407e5, hud_rst_va) + b"\xcb" * 4
-    log(f"  [UX] EVF/LCD HUD fixed (fid=25->17, width=48->112px): {', '.join(h for _, h in labels)}")
+    # (b) key_down_select @ 0x607f1b20 (bit5=held debounce; enter 3s select mode or toggle ON/OFF)
+    va_kdn = 0x607f1b20
+    s_kdn = bytearray()
+    s_kdn += b"\xf8\x40\x1c"                                # MOVBU (28, a0), d0
+    s_kdn += b"\xf8\xec\x20"                                # BTST 32, d0 (already physically held?)
+    b_ign = len(s_kdn); s_kdn += b"\xc9\x00"                # BNE ignore_repeat
+    s_kdn += b"\xfc\xa1" + struct.pack("<I", SYSTIM_PTR)    # MOV (0x60041ae8), a1
+    s_kdn += b"\x79"                                        # MOV (a1), d2 (now_ms)
+    s_kdn += b"\xfc\xa5" + struct.pack("<I", DEADLINE_VA)   # MOV (0x60247480), d1 (deadline)
+    s_kdn += b"\x88"                                        # MOV d2, d0
+    s_kdn += b"\xf1\x04"                                    # SUB d1, d0 (now_ms - deadline)
+    bge_pos = len(s_kdn); s_kdn += b"\xc2\x00"              # BGE enter_select
+    s_kdn += b"\xf8\x40\x1c"                                # MOVBU (28, a0), d0
+    s_kdn += b"\xf8\xec\x40"                                # BTST 64, d0
+    beq_pos = len(s_kdn); s_kdn += b"\xc8\x00"              # BEQ enter_select
+    s_kdn += b"\xf8\x24\x08"                                # MOV (8, a0), a1
+    s_kdn += b"\xf8\x45\x24"                                # MOVBU (36, a1), d1
+    s_kdn += b"\xa5\x00"                                    # CMP 0, d1
+    beq_f0 = len(s_kdn); s_kdn += b"\xc8\x00"               # BEQ force_off
+    s_kdn += b"\xfa\xe8\x10\x00"                            # XOR 0x10, d0
+    bra_f1 = len(s_kdn); s_kdn += b"\xca\x00"               # BRA finish_select
+    force_off = len(s_kdn)
+    s_kdn += b"\xf8\xe0\xef"                                # AND -17, d0
+    bra_f2 = len(s_kdn); s_kdn += b"\xca\x00"               # BRA finish_select
+    enter_select = len(s_kdn)
+    s_kdn += b"\xf8\x40\x1c"                                # MOVBU (28, a0), d0
+    finish_select = len(s_kdn)
+    s_kdn += b"\xf8\xe4\xe0"                                # OR -32, d0 (0xE0 = init + select + held)
+    s_kdn += b"\xf8\x50\x1c"                                # MOVBU d0, (28, a0)
+    s_kdn += b"\xfa\xc2" + struct.pack("<H", TIMEOUT_MS)    # ADD 3000, d2
+    s_kdn += b"\xfc\x89" + struct.pack("<I", DEADLINE_VA)   # MOV d2, (0x60247480)
+    s_kdn += b"\xf8\x44\x1d"                                # MOVBU (29, a0), d1
+    s_kdn += b"\xf8\xe5\x01"                                # OR 1, d1
+    s_kdn += b"\xf8\x54\x1d"                                # MOVBU d1, (29, a0)
+    ignore_repeat = len(s_kdn)
+    s_kdn += _jmp32(va_kdn + len(s_kdn), 0x613a0467)
+    s_kdn[b_ign + 1] = ignore_repeat - b_ign
+    s_kdn[bge_pos + 1] = enter_select - bge_pos
+    s_kdn[beq_pos + 1] = enter_select - beq_pos
+    s_kdn[beq_f0 + 1] = force_off - beq_f0
+    s_kdn[bra_f1 + 1] = finish_select - bra_f1
+    s_kdn[bra_f2 + 1] = finish_select - bra_f2
+    place_stub(va_kdn, s_kdn, 0x60)
 
-    # --- 4. One-button short-press cycling @ 0x60247360 (OFF -> 1..8 -> OFF) ---
-    btn_va = 0x60247360
-    btn = bytearray()
-    btn += b"\xf8\xec\x10"                                  # BTST 16, d0 (currently ON?)
-    btn += b"\xc9\x0d"                                      # BNE is_on (+13 -> btn_va + 0x10)
-    btn += b"\xf8\xe0\xf0"                                  # AND -16, d0 (clear slot bits)
-    btn += b"\xf8\xe4\x90"                                  # OR -112, d0 (init + ON, slot 0)
-    btn += _jmp32(btn_va + len(btn), 0x613a0458)
-    # is_on:
-    btn += b"\x82"                                          # MOV d0, d2
-    btn += b"\xf8\xe2\x0f"                                  # AND 15, d2 (slot 0..7)
-    btn += b"\x48"                                          # INC d2 (slot + 1)
-    btn += b"\xa6"                                          # CMP d1, d2 (slot+1 - count)
-    btn += b"\xc0\x0d"                                      # BLT next_slot (+13)
-    btn += b"\xf8\xe0\xe0"                                  # AND -32, d0 (OFF + clear slot)
-    btn += b"\xf8\xe4\x80"                                  # OR -128, d0 (keep init)
-    btn += _jmp32(btn_va + len(btn), 0x613a0458)
-    # next_slot:
-    btn += b"\xf8\xe0\xf0"                                  # AND -16, d0 (clear old slot)
-    btn += b"\xe8"                                          # ADD d2, d0 (set new slot)
-    btn += _jmp32(btn_va + len(btn), 0x613a0458)
-    check(len(btn) <= 0x40, f"btn_cyc stub too large: {len(btn)}")
-    img[btn_va - BASE:btn_va - BASE + len(btn)] = btn
+    # (b2) key_up_clear @ 0x607f1d38 (clears ONLY bit5 physical held flag, keeps bit6 select mode)
+    va_kup = 0x607f1d38
+    s_kup = bytearray()
+    s_kup += _call32(va_kup + len(s_kup), 0x60801c78, 0x00, 0x00)
+    s_kup += b"\xb0\x00"                                    # CMP 0, a0
+    b_kup_end = len(s_kup); s_kup += b"\xc8\x00"            # BEQ end
+    s_kup += b"\xf8\x40\x1c"                                # MOVBU (28, a0), d0
+    s_kup += b"\xf8\xe0\xdf"                                # AND -33, d0 (clear bit5 only!)
+    s_kup += b"\xf8\x50\x1c"                                # MOVBU d0, (28, a0)
+    kup_end = len(s_kup)
+    s_kup += _jmp32(va_kup + len(s_kup), 0x613a0467)
+    s_kup[b_kup_end + 1] = kup_end - b_kup_end
+    place_stub(va_kup, s_kup, 0x28)
 
-    # Hook ui_cave short-press release @ 0x613a044f (6B: XOR 0x10,d0; BRA +5) -> JMP btn_va + NOP
-    off_btn = 0x613a044f - BASE
-    check(bytes(img[off_btn:off_btn + 6]) == bytes.fromhex("fae81000ca05"),
-          "ui_cave short-press toggle mismatch @ 0x613a044f")
-    img[off_btn:off_btn + 6] = _jmp32(0x613a044f, btn_va) + b"\xcb"
-    log("  [UX] Custom button short-press -> one-button cycle (OFF -> 1..8 -> OFF); Hold+Dial preserved")
+    # (c) dial_gate_ab @ 0x607f1b80 & dial_gate_c @ 0x607f1bc0 (auto-expire after 3s -> stock dial)
+    def build_dial_gate(va, ok_target, stock_target):
+        g = bytearray()
+        g += b"\xf8\x44\x1c"                                # MOVBU (28, a0), d1
+        g += b"\xf8\xed\x40"                                # BTST 64, d1
+        b_st = len(g); g += b"\xc8\x00"                     # BEQ to_stock
+        g += b"\xfc\xa1" + struct.pack("<I", SYSTIM_PTR)    # MOV (0x60041ae8), a1
+        g += b"\x71"                                        # MOV (a1), d0
+        g += b"\xfc\xa5" + struct.pack("<I", DEADLINE_VA)   # MOV (0x60247480), d1
+        g += b"\xf1\x04"                                    # SUB d1, d0
+        b_ok = len(g); g += b"\xc0\x00"                     # BLT is_active
+        g += b"\xf8\x44\x1c"                                # MOVBU (28, a0), d1
+        g += b"\xf8\xe1\x9f"                                # AND -97, d1
+        g += b"\xf8\x54\x1c"                                # MOVBU d1, (28, a0)
+        g += b"\xf8\x44\x1d"                                # MOVBU (29, a0), d1
+        g += b"\xf8\xe5\x01"                                # OR 1, d1
+        g += b"\xf8\x54\x1d"                                # MOVBU d1, (29, a0)
+        to_stock = len(g)
+        g += _jmp32(va + len(g), stock_target)
+        is_active = len(g)
+        g += _jmp32(va + len(g), ok_target)
+        g[b_st + 1] = to_stock - b_st
+        g[b_ok + 1] = is_active - b_ok
+        return g
+
+    va_dg_ab = 0x607f1b80
+    va_dg_c = 0x607f1bc0
+    place_stub(va_dg_ab, build_dial_gate(va_dg_ab, 0x613a04f7, 0x613a0519), 0x40)
+    place_stub(va_dg_c, build_dial_gate(va_dg_c, 0x613a0547, 0x613a056f), 0x40)
+
+    # (d) dial_step_9state @ 0x607f1c00 (bidirectional OFF <-> 1..8 <-> OFF + refresh 3s deadline)
+    va_step = 0x607f1c00
+    s_st = bytearray()
+    s_st += b"\xf8\x44\x1c"                                 # MOVBU (28, a0), d1
+    s_st += b"\xf8\xed\x10"                                 # BTST 16, d1
+    b_on = len(s_st); s_st += b"\xc9\x00"                   # BNE cur_on
+    s_st += b"\x00"                                         # CLR d0 (idx = 0 = OFF)
+    b_go = len(s_st); s_st += b"\xca\x00"                   # BRA do_step
+    cur_on = len(s_st)
+    s_st += b"\x84"                                         # MOV d1, d0
+    s_st += b"\xf8\xe0\x0f"                                 # AND 15, d0
+    s_st += b"\x40"                                         # INC d0 (idx = 1..count)
+    do_step = len(s_st)
+    s_st += b"\xaa\x00"                                     # CMP 0, d2
+    b_bk = len(s_st); s_st += b"\xc0\x00"                   # BLT step_back
+    s_st += b"\x40"                                         # INC d0
+    s_st += b"\xac"                                         # CMP d3, d0
+    b_w1 = len(s_st); s_st += b"\xc3\x00"                   # BLE write_state
+    s_st += b"\x00"                                         # CLR d0
+    b_w2 = len(s_st); s_st += b"\xca\x00"                   # BRA write_state
+    step_back = len(s_st)
+    s_st += b"\x28\xff"                                     # ADD -1, d0
+    b_w3 = len(s_st); s_st += b"\xc2\x00"                   # BGE write_state
+    s_st += b"\x8c"                                         # MOV d3, d0
+    write_state = len(s_st)
+    s_st += b"\xa0\x00"                                     # CMP 0, d0
+    b_son = len(s_st); s_st += b"\xc9\x00"                  # BNE set_on
+    s_st += b"\xf8\xe1\xcf"                                 # AND -49, d1 (OFF, keep last slot)
+    s_st += b"\xf8\xe5\xc0"                                 # OR -64, d1 (init + select)
+    b_sv = len(s_st); s_st += b"\xca\x00"                   # BRA save_state
+    set_on = len(s_st)
+    s_st += b"\x28\xff"                                     # ADD -1, d0
+    s_st += b"\xf8\xe1\xc0"                                 # AND -64, d1
+    s_st += b"\xf8\xe5\xd0"                                 # OR -48, d1 (init + select + ON)
+    s_st += b"\xf2\x11"                                     # OR d0, d1
+    save_state = len(s_st)
+    s_st += b"\xf8\x54\x1c"                                 # MOVBU d1, (28, a0)
+    s_st += b"\xfc\xa1" + struct.pack("<I", SYSTIM_PTR)     # MOV (0x60041ae8), a1
+    s_st += b"\x71"                                         # MOV (a1), d0
+    s_st += b"\xfa\xc0" + struct.pack("<H", TIMEOUT_MS)     # ADD 3000, d0
+    s_st += b"\xfc\x81" + struct.pack("<I", DEADLINE_VA)    # MOV d0, (0x60247480)
+    s_st += b"\xf8\x44\x1d"                                 # MOVBU (29, a0), d1
+    s_st += b"\xf8\xe5\x01"                                 # OR 1, d1
+    s_st += b"\xf8\x54\x1d"                                 # MOVBU d1, (29, a0)
+    s_st += _jmp32(va_step + len(s_st), 0x613a04aa)
+    s_st[b_on + 1] = cur_on - b_on
+    s_st[b_go + 1] = do_step - b_go
+    s_st[b_bk + 1] = step_back - b_bk
+    s_st[b_w1 + 1] = write_state - b_w1
+    s_st[b_w2 + 1] = write_state - b_w2
+    s_st[b_w3 + 1] = write_state - b_w3
+    s_st[b_son + 1] = set_on - b_son
+    s_st[b_sv + 1] = save_state - b_sv
+    place_stub(va_step, s_st, 0x60)
+
+    # (e) hud_check @ 0x607f1c60 (select mode -> '-OFF-' / '-1CC-'..'-80T-', normal -> hide / '1:CC'..'8:80T')
+    va_hchk = 0x607f1c60
+    s_hc = bytearray()
+    s_hc += b"\xf8\xee\x40"                                 # BTST 64, d2
+    b_nm1 = len(s_hc); s_hc += b"\xc8\x00"                  # BEQ normal_mode
+    s_hc += b"\xfc\xa1" + struct.pack("<I", SYSTIM_PTR)     # MOV (0x60041ae8), a1
+    s_hc += b"\x71"                                         # MOV (a1), d0
+    s_hc += b"\xfc\xa5" + struct.pack("<I", DEADLINE_VA)    # MOV (0x60247480), d1
+    s_hc += b"\xf1\x04"                                     # SUB d1, d0
+    b_sa = len(s_hc); s_hc += b"\xc0\x00"                   # BLT select_active
+    s_hc += b"\xf8\xe2\x9f"                                 # AND -97, d2
+    s_hc += b"\xf8\x5a\x1c"                                 # MOVBU d2, (28, a2)
+    b_nm2 = len(s_hc); s_hc += b"\xca\x00"                  # BRA normal_mode
+    select_active = len(s_hc)
+    s_hc += b"\xf8\xee\x10"                                 # BTST 16, d2
+    b_son2 = len(s_hc); s_hc += b"\xc9\x00"                 # BNE select_on
+    s_hc += b"\x8a\x10"                                     # MOV 16, d2 ('-OFF-')
+    s_hc += _jmp32(va_hchk + len(s_hc), 0x6164071c)
+    select_on = len(s_hc)
+    s_hc += b"\x88"                                         # MOV d2, d0
+    s_hc += b"\xf8\xe0\x0f"                                 # AND 15, d0
+    s_hc += b"\xac"                                         # CMP d3, d0
+    b_hd1 = len(s_hc); s_hc += b"\xc6\x00"                  # BCC to_hide
+    s_hc += b"\x28\x08"                                     # ADD 8, d0 (8..15 -> '-1CC-'..'-80T-')
+    s_hc += b"\x82"                                         # MOV d0, d2
+    s_hc += _jmp32(va_hchk + len(s_hc), 0x6164071c)
+    normal_mode = len(s_hc)
+    s_hc += b"\xf8\xee\x10"                                 # BTST 16, d2
+    b_hd2 = len(s_hc); s_hc += b"\xc8\x00"                  # BEQ to_hide
+    s_hc += b"\x88"                                         # MOV d2, d0
+    s_hc += b"\xf8\xe0\x0f"                                 # AND 15, d0
+    s_hc += b"\xac"                                         # CMP d3, d0
+    b_hd3 = len(s_hc); s_hc += b"\xc6\x00"                  # BCC to_hide
+    s_hc += b"\x82"                                         # MOV d0, d2 (0..7 -> '1:CC'..'8:80T')
+    s_hc += _jmp32(va_hchk + len(s_hc), 0x6164071c)
+    to_hide = len(s_hc)
+    s_hc += _jmp32(va_hchk + len(s_hc), 0x616407b9)
+    s_hc[b_nm1 + 1] = normal_mode - b_nm1
+    s_hc[b_sa + 1] = select_active - b_sa
+    s_hc[b_nm2 + 1] = normal_mode - b_nm2
+    s_hc[b_son2 + 1] = select_on - b_son2
+    s_hc[b_hd1 + 1] = to_hide - b_hd1
+    s_hc[b_hd2 + 1] = to_hide - b_hd2
+    s_hc[b_hd3 + 1] = to_hide - b_hd3
+    place_stub(va_hchk, s_hc, 0x60)
+
+    # (f) hud_set @ 0x607f1cc0 & hud_rst @ 0x607f1ce0
+    va_hset = 0x607f1cc0
+    s_hs = bytearray()
+    s_hs += b"\x80\x11"                                     # MOV 17, d0
+    s_hs += b"\xfa\x73\x80\x00"                             # MOVHU d0, (128, a3)
+    s_hs += b"\x88"                                         # MOV d2, d0
+    s_hs += b"\xf8\xc0\x04"                                 # ASL 4, d0
+    s_hs += b"\xfc\xdc" + struct.pack("<I", hud_str_base)   # MOV hud_str_base, a0
+    s_hs += b"\xf1\x50"                                     # ADD a0, d0
+    s_hs += b"\x42\x0c"                                     # MOV d0, (12, SP)
+    s_hs += _jmp32(va_hset + len(s_hs), 0x61640776)
+    place_stub(va_hset, s_hs, 0x20)
+
+    va_hrst = 0x607f1ce0
+    s_hr = bytearray()
+    s_hr += b"\x80\x19"                                     # MOV 25, d0
+    s_hr += b"\xfa\x73\x80\x00"                             # MOVHU d0, (128, a3)
+    s_hr += b"\x00"                                         # CLR d0
+    s_hr += b"\x9c"                                         # MOV a3, a0
+    s_hr += _call32(va_hrst + len(s_hr), 0x60ead618, 0xE0, 0x10)
+    s_hr += _jmp32(va_hrst + len(s_hr), 0x616407ee)
+    place_stub(va_hrst, s_hr, 0x20)
+
+    # (g) s1_exit_hook @ 0x607f1d00 (hooked at 0x60ce59cb after obs-dispatch; msg 0x971e = S1 half-press -> instant exit!)
+    va_s1 = 0x607f1d00
+    s_s1 = bytearray()
+    s_s1 += b"\xfa\xb4\x8c\x01"                             # MOV (396, SP), d0
+    s_s1 += b"\xfc\xc8\x1e\x97\x00\x00"                     # CMP 0x0000971e, d0 (S1 half-press shutter, imm32!)
+    b_s1_no = len(s_s1); s_s1 += b"\xc9\x00"                # BNE do_cmp
+    s_s1 += _call32(va_s1 + len(s_s1), 0x60801c78, 0x00, 0x00)
+    s_s1 += b"\xb0\x00"                                     # CMP 0, a0
+    b_s1_r1 = len(s_s1); s_s1 += b"\xc8\x00"                # BEQ restore_d0
+    s_s1 += b"\xf8\x44\x1c"                                 # MOVBU (28, a0), d1
+    s_s1 += b"\xf8\xed\x40"                                 # BTST 64, d1
+    b_s1_r2 = len(s_s1); s_s1 += b"\xc8\x00"                # BEQ restore_d0
+    s_s1 += b"\xf8\xe1\x9f"                                 # AND -97, d1 (clear select & held)
+    s_s1 += b"\xf8\x54\x1c"                                 # MOVBU d1, (28, a0)
+    s_s1 += b"\xf8\x44\x1d"                                 # MOVBU (29, a0), d1
+    s_s1 += b"\xf8\xe5\x01"                                 # OR 1, d1 (redraw HUD)
+    s_s1 += b"\xf8\x54\x1d"                                 # MOVBU d1, (29, a0)
+    s1_rest = len(s_s1)
+    s_s1 += b"\xfa\xb4\x8c\x01"                             # MOV (396, SP), d0 (exact restore)
+    s1_cmp = len(s_s1)
+    s_s1 += b"\xac"                                         # CMP d3, d0 (original @ 0x60ce59cf)
+    s_s1 += _jmp32(va_s1 + len(s_s1), 0x60ce59d0)
+    s_s1[b_s1_no + 1] = s1_cmp - b_s1_no
+    s_s1[b_s1_r1 + 1] = s1_rest - b_s1_r1
+    s_s1[b_s1_r2 + 1] = s1_rest - b_s1_r2
+    place_stub(va_s1, s_s1, 0x38)
+
+    # --- 5. Patch ui_cave, GUI S1 dispatch & sd_ind hook sites (with exact before-byte checks) ---
+    def patch_site(va, old_hex, new_bytes, name):
+        old_b = bytes.fromhex(old_hex)
+        check(len(new_bytes) == len(old_b), f"Site {name} len mismatch")
+        off = va - BASE
+        check(bytes(img[off:off + len(old_b)]) == old_b, f"Site {name} before-bytes mismatch @ 0x{va:08x}")
+        img[off:off + len(new_bytes)] = new_bytes
+
+    # ui_cave & S1 hooks:
+    patch_site(0x613a03d6, "f8e19ff8541c", _jmp32(0x613a03d6, va_exit) + b"\xcb", "ui_other_key_exit")
+    patch_site(0x613a0400, "f8401cf8ec40c961", _jmp32(0x613a0400, va_kdn) + b"\xcb" * 3, "ui_key_down_loaded")
+    patch_site(0x613a041a, "f8401cf8ec40c947", _jmp32(0x613a041a, va_kdn) + b"\xcb" * 3, "ui_key_down_fresh")
+    patch_site(0x613a042d, "dd4b1846ff0000", _jmp32(0x613a042d, va_kup) + b"\xcb" * 2, "ui_key_up_clear_held")
+    patch_site(0x613a0486, "f8441c84f8e00f", _jmp32(0x613a0486, va_step) + b"\xcb" * 2, "ui_dial_step_9state")
+    patch_site(0x613a04ef, "f8441cf8ed40c824", _jmp32(0x613a04ef, va_dg_ab) + b"\xcb" * 3, "ui_dial_gate_ab")
+    patch_site(0x613a053f, "f8441cf8ed40c82a", _jmp32(0x613a053f, va_dg_c) + b"\xcb" * 3, "ui_dial_gate_c")
+    patch_site(0x60ce59cb, "fab48c01ac", _jmp32(0x60ce59cb, va_s1), "gui_s1_instant_exit")
+
+    # sd_ind hooks:
+    patch_site(0x61640709, "f8ee10c905ccab00", _jmp32(0x61640709, va_hchk) + b"\xcb" * 3, "sd_ind_check")
+    patch_site(0x61640752, "8f30", b"\x8f\x70", "sd_ind_width_tft")
+    patch_site(0x6164075d, "8f30", b"\x8f\x70", "sd_ind_width_evf")
+    patch_site(0x61640767, "8051f8930c882831f8930e00f89310", _jmp32(0x61640767, va_hset) + b"\xcb" * 10, "sd_ind_set")
+    patch_site(0x61640796, "3d210c", b"\x5d\x0c\xcb", "sd_ind_str_load")
+    patch_site(0x616407e5, "009cdd31ce86ffe010", _jmp32(0x616407e5, va_hrst) + b"\xcb" * 4, "sd_ind_rst")
+
+    log(f"  [UX] EVF/LCD HUD fixed (fid=25->17, width=112px): normal={', '.join(h for _, h, _ in labels)}")
+    log("  [UX] Mode 3 active: Short-press=3s Select/Toggle, Dial=OFF<->1..8, S1/3s=Instant Exit")
 
 
 def write_om_emu_patch_json(stock_bytes, stock_img, patched_img, out_path, log=print):
@@ -382,7 +598,7 @@ def build_curated_film_cfg(log=print):
     import looks_library
 
     profiles = []
-    for key, title, _menu_lbl, _hud_lbl, extra in CURATED_FILM_SPEC:
+    for key, title, _menu_lbl, _hud_lbl, _sel_lbl, extra in CURATED_FILM_SPEC:
         if key in CUSTOM_RECIPES:
             lk = CUSTOM_RECIPES[key]
             rec = {
