@@ -80,20 +80,20 @@ def sanitize_sd_name(raw: str) -> str:
 
 
 def preview_hud_tag(slot_idx_0: int, sd_name: str) -> str:
-    """Exact Python replica of firmware hud_set_dynamic @ 0x607f1c00 (fid=17, max 5 chars)."""
+    """Exact Python replica of firmware hud_set_dynamic @ 0x607f1c00 (fid=17, max 5 chars; '-' renders as '▎')."""
     s = sanitize_sd_name(sd_name)
     if not s:
-        return f"{slot_idx_0 + 1}:LUT"
+        return f"▎{slot_idx_0 + 1}LUT"
     out = []
-    if len(s) >= 2 and s[1] == ":":
+    if s.startswith("-") or (len(s) >= 2 and s[1] == ":"):
         limit = 5
         src = s
     else:
-        out.extend([str(slot_idx_0 + 1), ":"])
+        out.extend(["-", str(slot_idx_0 + 1)])
         limit = 3
         src = s
     for ch in src:
-        if len(out) >= (5 if limit == 5 else 5):
+        if len(out) >= 5:
             break
         u = ch.upper()
         if u in HUD_VALID:
@@ -101,7 +101,7 @@ def preview_hud_tag(slot_idx_0: int, sd_name: str) -> str:
             limit -= 1
             if limit <= 0:
                 break
-    return "".join(out)
+    return "".join(out).replace("-", "▎")
 
 
 def build_default_presets():
@@ -212,7 +212,7 @@ def run_self_test(out_dir: Path):
     names = [p["name"] for p in decoded["document"]["profiles"]]
     assert names[:2] == ["1:WRM", "Teal Film"], f"Name mismatch: {names}"
     assert preview_hud_tag(0, names[0]) == "1:WRM"
-    assert preview_hud_tag(1, names[1]) == "2:TEA"
+    assert preview_hud_tag(1, names[1]) == "▎2TEA"
     print("SELF-TEST PASSED! Names:", names, "CRC32:", decoded["crc32"])
 
 

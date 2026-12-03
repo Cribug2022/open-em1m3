@@ -69,20 +69,20 @@ CUSTOM_RECIPES = {
 # Curated 8-film simulation pack (Q1..Q8), calibrated for Olympus 12-sector HSL + film toning
 CURATED_FILM_SPEC = [
     # (recipe key, display name, menu label <=19B, HUD normal <=5, HUD select <=5, extra toning/contrast)
-    ("cl_chrome", "Classic Chrome", "1. Classic Chrome", "1:CC",  "-1CC-", {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
-    ("cl_neg",    "Classic Neg",    "2. Classic Neg",    "2:NC",  "-2NC-", {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
-    ("ricoh_neg", "Ricoh Neg",      "3. Ricoh GR-Neg",   "3:GRN", "-3GN-", {}),
-    ("ricoh_pos", "Ricoh Pos",      "4. Ricoh GR-Pos",   "4:GRP", "-4GP-", {}),
-    ("portra",    "Portra 400",     "5. Portra 400",     "5:POR", "-5PR-", {"highlights": {"color": "yellow", "strength": 1}, "blacks": 1, "whites": -1}),
-    ("gold",      "Gold 200",       "6. Gold 200",       "6:GLD", "-6GD-", {"shadows": {"color": "orange-red", "strength": 1}, "highlights": {"color": "yellow", "strength": 2}, "blacks": 1}),
-    ("kchrome",   "Kodachrome 64",  "7. Kodachrome 64",  "7:K64", "-7K6-", {"shadows": {"color": "blue", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -2, "whites": 1}),
-    ("cinestill", "CineStill 800T", "8. CineStill 800T", "8:80T", "-80T-", {"shadows": {"color": "blue", "strength": 2}, "highlights": {"color": "orange-red", "strength": 2}}),
+    ("cl_chrome", "Classic Chrome", "[1] Classic Chrome", "-1CC-", "-1CC-", {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
+    ("cl_neg",    "Classic Neg",    "[2] Classic Neg",    "-2NC-", "-2NC-", {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
+    ("ricoh_neg", "Ricoh Neg",      "[3] Ricoh GR-Neg",   "-3GRN", "-3GRN", {}),
+    ("ricoh_pos", "Ricoh Pos",      "[4] Ricoh GR-Pos",   "-4GRP", "-4GRP", {}),
+    ("portra",    "Portra 400",     "[5] Portra 400",     "-5POR", "-5POR", {"highlights": {"color": "yellow", "strength": 1}, "blacks": 1, "whites": -1}),
+    ("gold",      "Gold 200",       "[6] Gold 200",       "-6GLD", "-6GLD", {"shadows": {"color": "orange-red", "strength": 1}, "highlights": {"color": "yellow", "strength": 2}, "blacks": 1}),
+    ("kchrome",   "Kodachrome 64",  "[7] Kodachrome 64",  "-7K64", "-7K64", {"shadows": {"color": "blue", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -2, "whites": 1}),
+    ("cinestill", "CineStill 800T", "[8] CineStill 800T", "-880T", "-880T", {"shadows": {"color": "blue", "strength": 2}, "highlights": {"color": "orange-red", "strength": 2}}),
 ]
 
 # Phase 3 Chinese UI strings (all characters verified against stock E139 Simplified Chinese font!)
 ZH_STRINGS = {
     # (VA, byte_slot_len, expected_stock_utf16_prefix, new_zh_text)
-    "0x7f10_badge": (0x613a0610, 12,  "Q-LUT",     "Q-LUT"),
+    "0x7f10_badge": (0x613a0610, 12,  "Q-LUT",     "LUT"),
     "0x7f11_title": (0x613a061c, 20,  "Quasi LUT", "自定义LUT"),
     "0x7f12_help":  (0x613a0630, 124, "Press: Quasi LUT on / off.\nHold + dial: next / previous look.",
                      "短按: 开启/关闭自定义LUT。\n按住+拨盘或方向键左右: 切换LUT。"),
@@ -334,19 +334,23 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     # Prepare destination buffer a1 = a2 + 128 (12B in uncached QSC4 RAM)
     s_hs += b"\x99"                                         # MOV a2, a1
     s_hs += b"\xfa\xd1" + struct.pack("<H", HUD_BUF_OFF)    # ADD 128, a1
-    # Check if name starts with explicit '1'..'8' + ':' (e.g. "6:GLD") -> copy up to 5 valid chars verbatim!
+    # Check if name starts with explicit '-' (e.g. "-6GD-") OR has ':' at [1] (e.g. "6:GLD") -> copy up to 5 verbatim!
+    s_hs += b"\xf0\x40"                                     # MOVBU (a0), d0
+    s_hs += b"\xa0\x2d"                                     # CMP '-', d0
+    b_v1 = len(s_hs); s_hs += b"\xc8\x00"                   # BEQ verbatim_5
     s_hs += b"\xf8\x40\x01"                                 # MOVBU (1, a0), d0
     s_hs += b"\xa0\x3a"                                     # CMP ':', d0
     b_auto = len(s_hs); s_hs += b"\xc9\x00"                 # BNE auto_prefix
+    verbatim_5 = len(s_hs)
     s_hs += b"\x85\x05"                                     # MOV 5, d1 (max 5 chars)
     b_lp0 = len(s_hs); s_hs += b"\xca\x00"                  # BRA copy_loop
     auto_prefix = len(s_hs)
-    # Auto prefix: ('1' + d2) + ':' + up to 3 valid fid=17 chars
-    s_hs += b"\x88"                                         # MOV d2, d0
-    s_hs += b"\x28\x31"                                     # ADD '1', d0
+    # Cinema-style HUD badge: '-' (renders as sleek white vertical bar '▎') + ('1' + d2) + up to 3 valid fid=17 chars
+    s_hs += b"\x80\x2d"                                     # MOV '-', d0 (vertical white accent bar '▎')
     s_hs += b"\xf0\x71"                                     # MOVHU d0, (a1)
     s_hs += b"\x21\x02"                                     # ADD 2, a1
-    s_hs += b"\x80\x3a"                                     # MOV ':', d0
+    s_hs += b"\x88"                                         # MOV d2, d0
+    s_hs += b"\x28\x31"                                     # ADD '1', d0
     s_hs += b"\xf0\x71"                                     # MOVHU d0, (a1)
     s_hs += b"\x21\x02"                                     # ADD 2, a1
     s_hs += b"\x85\x03"                                     # MOV 3, d1 (max 3 more chars)
@@ -394,6 +398,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     s_hs += b"\x42\x0c"                                     # MOV d0, (12, SP)
     s_hs += _jmp32(va_hset + len(s_hs), 0x61640776)
     s_hs[b_fb + 1] = (fallback - b_fb) & 0xFF
+    s_hs[b_v1 + 1] = (verbatim_5 - b_v1) & 0xFF
     s_hs[b_auto + 1] = (auto_prefix - b_auto) & 0xFF
     s_hs[b_lp0 + 1] = (copy_loop - b_lp0) & 0xFF
     s_hs[b_dn1 + 1] = (finish_buf - b_dn1) & 0xFF
@@ -438,6 +443,51 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
 
     log("  [UX] EVF/LCD HUD dynamic SD names active (reads QLU40.BIN NAMES @ chunk2+10400, fid=17, 112px)")
     log("  [UX] Controls: Short-press=ON/OFF, Hold + Dial OR Hold + D-pad Left/Right = Prev/Next LUT")
+
+
+def apply_video_bitrate_mod(img, log=print):
+    """Experimental H.264 video bitrate upgrade for 4K UHD & 1080p FHD (TruePic IX safe tier).
+
+    Table @ 0x60545608 is shared by BOTH the H.264 encoder config (0x6040084d) AND the
+    recording-time / buffer validator (0x60406cb7). Paired IPB max-bitrate ceiling @ 0x60400b3d
+    is raised in lockstep so the encoder never clamps or rejects the higher 4K IPB bitrate.
+      - 4K UHD (30p/25p/24p): 100 Mbps -> 160 Mbps
+      - 1080p FHD SF (all fps): 50 Mbps -> 100 Mbps
+      - 1080p FHD F  (all fps): 28 Mbps ->  60 Mbps
+      - IPB Max Bitrate cap:  105 Mbps -> 180 Mbps (well below stock C4K 235M / 250M cap)
+    """
+    u32_edits = [
+        # 4K UHD 30p / 25p / 24p (100M -> 160M)
+        (0x60545680, 100_000_000, 160_000_000, "4K_30p_IPB"),
+        (0x60545690, 100_000_000, 160_000_000, "4K_25p_IPB"),
+        (0x605456a0, 100_000_000, 160_000_000, "4K_24p_IPB"),
+        # 1080p FHD SF across all 5 fps slots (50M -> 100M)
+        (0x605456ac,  50_000_000, 100_000_000, "FHD_SF_fps0"),
+        (0x605456bc,  50_000_000, 100_000_000, "FHD_SF_fps1"),
+        (0x605456cc,  50_000_000, 100_000_000, "FHD_SF_fps2"),
+        (0x605456dc,  50_000_000, 100_000_000, "FHD_SF_fps3"),
+        (0x605456ec,  50_000_000, 100_000_000, "FHD_SF_fps4"),
+        # 1080p FHD F across all 5 fps slots (28M -> 60M)
+        (0x605456b0,  28_000_000,  60_000_000, "FHD_F_fps0"),
+        (0x605456c0,  28_000_000,  60_000_000, "FHD_F_fps1"),
+        (0x605456d0,  28_000_000,  60_000_000, "FHD_F_fps2"),
+        (0x605456e0,  28_000_000,  60_000_000, "FHD_F_fps3"),
+        (0x605456f0,  28_000_000,  60_000_000, "FHD_F_fps4"),
+    ]
+    for va, old_v, new_v, lbl in u32_edits:
+        off = va - BASE
+        actual = struct.unpack_from("<I", img, off)[0]
+        check(actual == old_v, f"Video bitrate mismatch @ 0x{va:08x} ({lbl}): got {actual}, expected {old_v}")
+        struct.pack_into("<I", img, off, new_v)
+
+    # Paired IPB max-bitrate ceiling: MOV 0x06422c40 (105M), d0 -> MOV 0x0aba9500 (180M), d0
+    cap_va = 0x60400b3d
+    cap_off = cap_va - BASE
+    old_cap = b"\xfc\xcc" + struct.pack("<I", 105_000_000)
+    new_cap = b"\xfc\xcc" + struct.pack("<I", 180_000_000)
+    check(bytes(img[cap_off:cap_off + 6]) == old_cap, f"IPB max-bitrate cap mismatch @ 0x{cap_va:08x}")
+    img[cap_off:cap_off + 6] = new_cap
+    log("  [VIDEO] High-bitrate mod active: 4K=160Mbps, 1080p SF=100Mbps, 1080p F=60Mbps, IPB cap=180Mbps")
 
 
 def write_om_emu_patch_json(stock_bytes, stock_img, patched_img, out_path, log=print):
@@ -615,7 +665,7 @@ def collect_source_b_patches(profile_path, quasi_asset_path, quasi_cfg):
 
 
 def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_bank_out=None,
-                   quality="fast", zh_localize=True, use_film_pack=True, log=print):
+                   quality="fast", zh_localize=True, use_film_pack=True, high_bitrate=False, log=print):
     """Build the merged E-M1 Mark III custom firmware and verify all checksums."""
     stock_path = Path(stock_path).resolve()
     output_path = Path(output_path).resolve()
@@ -671,8 +721,12 @@ def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_ba
         log("4. Injecting Simplified Chinese UI localization (verified against stock CHS font)...")
         apply_zh_localization(img, plains, log=log)
 
-    log("4b. Applying Quasi LUT UX enhancements (H1 preview, film names, HUD fid=17, 1-button cycle)...")
+    log("4b. Applying Quasi LUT UX enhancements (H1 preview, film names, cinema HUD fid=17, D-pad L/R)...")
     apply_lut_ux_enhancements(img, quasi_cfg, log=log)
+
+    if high_bitrate:
+        log("4c. Applying experimental H.264 high-bitrate video mod (4K 160M / 1080p SF 100M / F 60M)...")
+        apply_video_bitrate_mod(img, log=log)
 
     log("5. Recompressing Block 0 (Blob A / Blob B) & verifying round-trip...")
     out_main = modcore.rebuild_main(main_raw, img)
@@ -729,6 +783,7 @@ def main():
     ap.add_argument("--quality", choices=("fast", "normal"), default="fast", help="LUT fitting quality")
     ap.add_argument("--no-zh-localize", action="store_true", help="Disable Chinese UI localization")
     ap.add_argument("--no-film-pack", action="store_true", help="Do not load curated 8-film pack when --cube is empty")
+    ap.add_argument("--high-bitrate", action="store_true", help="Enable experimental 4K 160M / 1080p SF 100M / F 60M video bitrate mod")
     args = ap.parse_args()
     build_firmware(
         stock_path=args.stock,
@@ -739,6 +794,7 @@ def main():
         quality=args.quality,
         zh_localize=not args.no_zh_localize,
         use_film_pack=not args.no_film_pack,
+        high_bitrate=args.high_bitrate,
     )
 
 
