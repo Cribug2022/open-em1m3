@@ -69,14 +69,14 @@ CUSTOM_RECIPES = {
 # Curated 8-film simulation pack (Q1..Q8), calibrated for Olympus 12-sector HSL + film toning
 CURATED_FILM_SPEC = [
     # (recipe key, display name, menu label <=19B, HUD normal <=5, HUD select <=5, extra toning/contrast)
-    ("cl_chrome", "Classic Chrome", "[1] Classic Chrome", "-1CC-", "-1CC-", {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
-    ("cl_neg",    "Classic Neg",    "[2] Classic Neg",    "-2NC-", "-2NC-", {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
-    ("ricoh_neg", "Ricoh Neg",      "[3] Ricoh GR-Neg",   "-3GRN", "-3GRN", {}),
-    ("ricoh_pos", "Ricoh Pos",      "[4] Ricoh GR-Pos",   "-4GRP", "-4GRP", {}),
-    ("portra",    "Portra 400",     "[5] Portra 400",     "-5POR", "-5POR", {"highlights": {"color": "yellow", "strength": 1}, "blacks": 1, "whites": -1}),
-    ("gold",      "Gold 200",       "[6] Gold 200",       "-6GLD", "-6GLD", {"shadows": {"color": "orange-red", "strength": 1}, "highlights": {"color": "yellow", "strength": 2}, "blacks": 1}),
-    ("kchrome",   "Kodachrome 64",  "[7] Kodachrome 64",  "-7K64", "-7K64", {"shadows": {"color": "blue", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -2, "whites": 1}),
-    ("cinestill", "CineStill 800T", "[8] CineStill 800T", "-880T", "-880T", {"shadows": {"color": "blue", "strength": 2}, "highlights": {"color": "orange-red", "strength": 2}}),
+    ("cl_chrome", "Classic Chrome", "[1] Classic Chrome", "1:CC",  "1:CC",  {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
+    ("cl_neg",    "Classic Neg",    "[2] Classic Neg",    "2:NC",  "2:NC",  {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
+    ("ricoh_neg", "Ricoh Neg",      "[3] Ricoh GR-Neg",   "3:GRN", "3:GRN", {}),
+    ("ricoh_pos", "Ricoh Pos",      "[4] Ricoh GR-Pos",   "4:GRP", "4:GRP", {}),
+    ("portra",    "Portra 400",     "[5] Portra 400",     "5:POR", "5:POR", {"highlights": {"color": "yellow", "strength": 1}, "blacks": 1, "whites": -1}),
+    ("gold",      "Gold 200",       "[6] Gold 200",       "6:GLD", "6:GLD", {"shadows": {"color": "orange-red", "strength": 1}, "highlights": {"color": "yellow", "strength": 2}, "blacks": 1}),
+    ("kchrome",   "Kodachrome 64",  "[7] Kodachrome 64",  "7:K64", "7:K64", {"shadows": {"color": "blue", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -2, "whites": 1}),
+    ("cinestill", "CineStill 800T", "[8] CineStill 800T", "8:80T", "8:80T", {"shadows": {"color": "blue", "strength": 2}, "highlights": {"color": "orange-red", "strength": 2}}),
 ]
 
 # Phase 3 Chinese UI strings (all characters verified against stock E139 Simplified Chinese font!)
@@ -345,12 +345,12 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     s_hs += b"\x85\x05"                                     # MOV 5, d1 (max 5 chars)
     b_lp0 = len(s_hs); s_hs += b"\xca\x00"                  # BRA copy_loop
     auto_prefix = len(s_hs)
-    # Cinema-style HUD badge: '-' (renders as sleek white vertical bar '▎') + ('1' + d2) + up to 3 valid fid=17 chars
-    s_hs += b"\x80\x2d"                                     # MOV '-', d0 (vertical white accent bar '▎')
-    s_hs += b"\xf0\x71"                                     # MOVHU d0, (a1)
-    s_hs += b"\x21\x02"                                     # ADD 2, a1
+    # Clean HUD format: ('1' + d2) + ':' + up to 3 valid fid=17 chars (e.g. 1:CLA, 6:GOL)
     s_hs += b"\x88"                                         # MOV d2, d0
     s_hs += b"\x28\x31"                                     # ADD '1', d0
+    s_hs += b"\xf0\x71"                                     # MOVHU d0, (a1)
+    s_hs += b"\x21\x02"                                     # ADD 2, a1
+    s_hs += b"\x80\x3a"                                     # MOV ':', d0
     s_hs += b"\xf0\x71"                                     # MOVHU d0, (a1)
     s_hs += b"\x21\x02"                                     # ADD 2, a1
     s_hs += b"\x85\x03"                                     # MOV 3, d1 (max 3 more chars)
