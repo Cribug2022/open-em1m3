@@ -10,6 +10,7 @@
 """
 import copy
 import os
+import struct
 import sys
 import threading
 import traceback
@@ -30,6 +31,7 @@ for _sub in (
 
 import quasi_lut  # noqa: E402
 import quasi_fit  # noqa: E402
+import quasi_bank  # noqa: E402
 import quasi_bank_v4  # noqa: E402
 
 try:
@@ -104,6 +106,24 @@ def preview_hud_tag(slot_idx_0: int, sd_name: str) -> str:
     return "".join(out)
 
 
+def format_custom_hud(slot_idx_0: int, raw_hud: str) -> str:
+    """Normalize user-typed HUD tag (max 5 chars in fid=17 charset; auto-prepends 'N:' if omitted)."""
+    filtered = "".join(ch for ch in raw_hud.upper() if ch in HUD_VALID)[:5]
+    if not filtered:
+        return ""
+    if filtered.startswith("-") or (len(filtered) >= 2 and filtered[1] == ":"):
+        return filtered
+    return f"{slot_idx_0 + 1}:{filtered[:3]}"
+
+
+def effective_hud(slot_idx_0: int, item: dict) -> str:
+    """Return exact HUD text shown on camera for a slot dict."""
+    custom = format_custom_hud(slot_idx_0, item.get("hud", ""))
+    if custom:
+        return custom
+    return preview_hud_tag(slot_idx_0, item.get("name", ""))
+
+
 def build_default_presets():
     """Return list of 8 slot dicts using curated film recipes."""
     slots = []
@@ -126,7 +146,7 @@ def build_default_presets():
             if opt in lk:
                 rec[opt] = copy.deepcopy(lk[opt])
         rec.update(copy.deepcopy(extra))
-        slots.append({"name": title, "source": "内置胶片预设", "path": None, "recipe": rec})
+        slots.append({"name": title, "hud": "", "source": "内置胶片预设", "path": None, "recipe": rec})
     return slots
 
 
@@ -139,10 +159,11 @@ def convert_and_export(slots, out_dir: Path, quality: str = "fast", log=print):
 
     profiles = []
     for idx, item in enumerate(slots, 1):
-        name = sanitize_sd_name(item["name"]) or f"LUT {idx}"
+        disp_name = sanitize_sd_name(item["name"]) or f"LUT {idx}"
+        hud_tag = effective_hud(idx - 1, item)
         if item.get("recipe") is not None:
             rec = copy.deepcopy(item["recipe"])
-            log(f"[{idx}/{len(slots)}] 使用已就绪配方: {name} (HUD: {preview_hud_tag(idx - 1, name)})")
+            log(f"[{idx}/{len(slots)}] 使用已就绪配方: {disp_name} (HUD: {hud_tag})")
         else:
             lp = Path(item["path"])
             if not lp.is_file():
@@ -151,8 +172,17 @@ def convert_and_export(slots, out_dir: Path, quality: str = "fast", log=print):
             grade = quasi_fit.load_grade(str(lp))
             res = quasi_fit.fit(grade, level="full", quality=quality)
             rec = dict(res["recipe"])
-            log(f"    -> 完成拟合，名称={name}，HUD预览={preview_hud_tag(idx - 1, name)}")
-        rec["name"] = name
+            log(f"    -> 完成拟合，名称={disp_name}，HUD={hud_tag}")
+        # If user set an independent 5-char HUD tag (e.g. 1:CLA / -6GD-), pack "HUD|Name" (<=18B):
+        # camera firmware stops at 5 valid chars (before '|') while re-opening recovers both!
+        # For <5-char HUD tags (e.g. 1:AA), store exact hud_tag so camera displays exact 4 chars.
+        custom_hud = format_custom_hud(idx - 1, item.get("hud", ""))
+        if custom_hud and len(custom_hud) == 5 and disp_name and disp_name != custom_hud:
+            rec["name"] = f"{custom_hud}|{disp_name}"[:18]
+        elif custom_hud:
+            rec["name"] = custom_hud
+        else:
+            rec["name"] = disp_name
         profiles.append(rec)
 
     cfg = quasi_lut.normalise({"profiles": profiles, "default": {"on": False, "profile": 1}}, allow_empty=True)
@@ -319,7 +349,7 @@ def launch_gui():
         tree.delete(*tree.get_children())
         for i, item in enumerate(slots):
             nm = sanitize_sd_name(item["name"])
-            hud = preview_hud_tag(i, nm)
+            hud = effective_hud(i, item)
             tree.insert("", tk.END, iid=str(i), values=(f"槽位 {i + 1}", nm, hud, item["source"]))
         if select_idx is not None and 0 <= select_idx < len(slots):
             tree.selection_set(str(select_idx))
@@ -334,9 +364,8 @@ def launch_gui():
                 name_var.set("")
                 hud_var.set("")
                 return
-            nm = slots[idx]["name"]
-            name_var.set(nm)
-            hud_var.set(preview_hud_tag(idx, nm))
+            name_var.set(slots[idx]["name"])
+            hud_var.set(effective_hud(idx, slots[idx]))
         finally:
             syncing[0] = False
 
@@ -348,12 +377,13 @@ def launch_gui():
             return
         clean = sanitize_sd_name(name_var.get())
         slots[idx]["name"] = clean
-        hud = preview_hud_tag(idx, clean)
-        syncing[0] = True
-        try:
-            hud_var.set(hud)
-        finally:
-            syncing[0] = False
+        hud = effective_hud(idx, slots[idx])
+        if not slots[idx].get("hud"):
+            syncing[0] = True
+            try:
+                hud_var.set(hud)
+            finally:
+                syncing[0] = False
         tree.item(str(idx), values=(f"槽位 {idx + 1}", clean, hud, slots[idx]["source"]))
 
     def on_hud_change(*_args):
@@ -362,25 +392,11 @@ def launch_gui():
         idx = get_sel_index()
         if idx is None or idx >= len(slots):
             return
-        raw = hud_var.get().upper()
-        filtered = "".join(ch for ch in raw if ch in HUD_VALID)[:5]
-        # Encode into QLU40.BIN name so firmware hud_set_dynamic displays exact tag
-        if not filtered:
-            sd_name = ""
-            actual_hud = f"{idx + 1}:LUT"
-        elif filtered.startswith("-") or (len(filtered) >= 2 and filtered[1] == ":"):
-            sd_name = filtered
-            actual_hud = preview_hud_tag(idx, sd_name)
-        else:
-            sd_name = f"{idx + 1}:{filtered[:3]}"
-            actual_hud = preview_hud_tag(idx, sd_name)
-        slots[idx]["name"] = sd_name
-        syncing[0] = True
-        try:
-            name_var.set(sd_name)
-        finally:
-            syncing[0] = False
-        tree.item(str(idx), values=(f"槽位 {idx + 1}", sd_name, actual_hud, slots[idx]["source"]))
+        raw = hud_var.get()
+        slots[idx]["hud"] = raw
+        hud = effective_hud(idx, slots[idx])
+        # Keep 槽位名称 completely independent (do NOT overwrite name_var!)
+        tree.item(str(idx), values=(f"槽位 {idx + 1}", sanitize_sd_name(slots[idx]["name"]), hud, slots[idx]["source"]))
 
     tree.bind("<<TreeviewSelect>>", on_select)
     name_var.trace_add("write", on_name_change)
@@ -407,7 +423,7 @@ def launch_gui():
                 break
             lp = Path(p)
             nm = sanitize_sd_name(lp.stem) or f"LUT {len(slots) + 1}"
-            slots.append({"name": nm, "source": lp.name, "path": str(lp), "recipe": None})
+            slots.append({"name": nm, "hud": "", "source": lp.name, "path": str(lp), "recipe": None})
             added += 1
         refresh_tree(len(slots) - 1)
         append_log(f"已添加 {added} 个 LUT 文件（当前共 {len(slots)}/8 个槽位）。")
@@ -420,12 +436,23 @@ def launch_gui():
         if not p:
             return
         try:
-            decoded = quasi_bank_v4.decode(Path(p).read_bytes())
+            raw_bin = Path(p).read_bytes()
+            decoded = quasi_bank_v4.decode(raw_bin)
             profs = decoded["document"]["profiles"]
             slots.clear()
             for prof in profs:
+                raw_nm = sanitize_sd_name(prof.get("name", ""))
+                if "|" in raw_nm:
+                    h_part, d_part = raw_nm.split("|", 1)
+                    custom_hud = h_part.strip()
+                    disp_nm = d_part.strip() or custom_hud
+                elif raw_nm.startswith("-") or (len(raw_nm) >= 2 and raw_nm[1] == ":"):
+                    disp_nm, custom_hud = raw_nm, raw_nm
+                else:
+                    disp_nm, custom_hud = raw_nm, ""
                 slots.append({
-                    "name": sanitize_sd_name(prof.get("name", "")),
+                    "name": disp_nm,
+                    "hud": custom_hud,
                     "source": f"已加载: {Path(p).name}",
                     "path": None,
                     "recipe": copy.deepcopy(prof),
