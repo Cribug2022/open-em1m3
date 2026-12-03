@@ -665,7 +665,8 @@ def collect_source_b_patches(profile_path, quasi_asset_path, quasi_cfg):
 
 
 def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_bank_out=None,
-                   quality="fast", zh_localize=True, use_film_pack=True, high_bitrate=False, log=print):
+                   quality="fast", zh_localize=True, use_film_pack=True, high_bitrate=False,
+                   xpan=False, longpress=False, log=print):
     """Build the merged E-M1 Mark III custom firmware and verify all checksums."""
     stock_path = Path(stock_path).resolve()
     output_path = Path(output_path).resolve()
@@ -696,8 +697,13 @@ def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_ba
             owner[(blk, pos)] = fid
         buf[off:off + len(new_bytes)] = new_bytes
 
-    log("2. Applying Source A patches (iso_auto_low, stack_any_lens)...")
-    src_a = load_source_a_edits(MODS_JSON)
+    src_a_ids = ["iso_auto_low", "stack_any_lens"]
+    if xpan:
+        src_a_ids.append("panorama")
+    if longpress:
+        src_a_ids.append("second_longpress")
+    log(f"2. Applying Source A patches ({', '.join(src_a_ids)})...")
+    src_a = load_source_a_edits(MODS_JSON, ids=tuple(src_a_ids))
     for mid, stock_sha, edits in src_a:
         check(modcore.stock_digest(img, edits, plains) == stock_sha, f"Source A stock digest mismatch for {mid}")
         for blk, addr, new in edits:
@@ -784,6 +790,8 @@ def main():
     ap.add_argument("--no-zh-localize", action="store_true", help="Disable Chinese UI localization")
     ap.add_argument("--no-film-pack", action="store_true", help="Do not load curated 8-film pack when --cube is empty")
     ap.add_argument("--high-bitrate", action="store_true", help="Enable experimental 4K 160M / 1080p SF 100M / F 60M video bitrate mod")
+    ap.add_argument("--xpan", action="store_true", help="Enable Hasselblad XPAN 65:24 aspect ratio with XPAN icons (panorama)")
+    ap.add_argument("--longpress", action="store_true", help="Enable second long-press function on 12 buttons (second_longpress)")
     args = ap.parse_args()
     build_firmware(
         stock_path=args.stock,
@@ -795,6 +803,8 @@ def main():
         zh_localize=not args.no_zh_localize,
         use_film_pack=not args.no_film_pack,
         high_bitrate=args.high_bitrate,
+        xpan=args.xpan,
+        longpress=args.longpress,
     )
 
 
