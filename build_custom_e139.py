@@ -445,7 +445,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     log("  [UX] Controls: Short-press=ON/OFF, Hold + Dial OR Hold + D-pad Left/Right = Prev/Next LUT")
 
 
-def apply_video_bitrate_mod(img, log=print):
+def apply_video_bitrate_mod(img, plains, log=print):
     """Experimental H.264 video bitrate upgrade for 4K UHD & 1080p FHD (TruePic IX safe tier).
 
     Table @ 0x60545608 is shared by BOTH the H.264 encoder config (0x6040084d) AND the
@@ -455,6 +455,7 @@ def apply_video_bitrate_mod(img, log=print):
       - 1080p FHD SF (all fps): 50 Mbps -> 100 Mbps
       - 1080p FHD F  (all fps): 28 Mbps ->  60 Mbps
       - IPB Max Bitrate cap:  105 Mbps -> 180 Mbps (well below stock C4K 235M / 250M cap)
+    Also updates Block 1 (chstft) movie quality labels in-place to show real bitrates.
     """
     u32_edits = [
         # 4K UHD 30p / 25p / 24p (100M -> 160M)
@@ -487,7 +488,29 @@ def apply_video_bitrate_mod(img, log=print):
     new_cap = b"\xfc\xcc" + struct.pack("<I", 180_000_000)
     check(bytes(img[cap_off:cap_off + 6]) == old_cap, f"IPB max-bitrate cap mismatch @ 0x{cap_va:08x}")
     img[cap_off:cap_off + 6] = new_cap
+
+    # Update Block 1 (Simplified Chinese chstft) movie quality labels in-place to show real bitrates
+    chs_chars = load_stock_chs_charset(plains[1])
+    blk1 = plains[1]
+    b1_labels = [
+        (0x117ece, "MOV 3840\u00d72160",           "4K 160Mbps"),
+        (0x117eea, "MOV 4096\u00d72160",           "C4K 235Mbps"),
+        (0x113d72, "MOV 1920\u00d71080 Super Fine", "MOV 1080p SF 100Mbps"),
+        (0x113d1c, "MOV 1920\u00d71080 Fine",       "MOV 1080p F 60Mbps"),
+        (0x113da4, "MOV 1920\u00d71080 Fine",       "MOV 1080p F 60Mbps"),
+        (0x113d42, "MOV 1920\u00d71080 ALL-Intra",  "MOV 1080p A-I 200Mbps"),
+    ]
+    for off, old_s, new_s in b1_labels:
+        missing = [c for c in new_s if c not in chs_chars]
+        check(not missing, f"Glyph(s) missing in chstft for {new_s!r}: {''.join(missing)}")
+        enc_old = old_s.encode("utf-16le") + b"\x00\x00"
+        enc_new = new_s.encode("utf-16le") + b"\x00\x00"
+        check(len(enc_new) <= len(enc_old), f"Bitrate UI label too long @ 0x{off:06x}: {new_s!r}")
+        check(bytes(blk1[off:off + len(enc_old)]) == enc_old, f"Block 1 string mismatch @ 0x{off:06x}")
+        blk1[off:off + len(enc_old)] = enc_new + b"\x00" * (len(enc_old) - len(enc_new))
+
     log("  [VIDEO] High-bitrate mod active: 4K=160Mbps, 1080p SF=100Mbps, 1080p F=60Mbps, IPB cap=180Mbps")
+    log("  [VIDEO] Block 1 chstft UI labels updated: 4K 160Mbps / C4K 235Mbps / 1080p SF 100Mbps / F 60Mbps / A-I 200Mbps")
 
 
 def write_om_emu_patch_json(stock_bytes, stock_img, patched_img, out_path, log=print):
@@ -732,7 +755,7 @@ def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_ba
 
     if high_bitrate:
         log("4c. Applying experimental H.264 high-bitrate video mod (4K 160M / 1080p SF 100M / F 60M)...")
-        apply_video_bitrate_mod(img, log=log)
+        apply_video_bitrate_mod(img, plains, log=log)
 
     log("5. Recompressing Block 0 (Blob A / Blob B) & verifying round-trip...")
     out_main = modcore.rebuild_main(main_raw, img)
