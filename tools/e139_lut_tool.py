@@ -264,18 +264,23 @@ def launch_gui():
     tree.configure(yscrollcommand=sb.set)
     sb.pack(side=tk.RIGHT, fill=tk.Y)
 
-    # Inline editor for selected slot's SD name
-    edit_fr = ttk.LabelFrame(root, text="外挂名称编辑（保存到 QLU40.BIN，相机屏幕/取景器直接动态读取）", padding=(10, 6))
+    # Inline editor for selected slot's SD name & custom HUD text
+    edit_fr = ttk.LabelFrame(root, text="外挂名称 & 相机 HUD 显示编辑（保存到 QLU40.BIN，相机屏幕/取景器直接读取）", padding=(10, 6))
     edit_fr.pack(fill=tk.X, padx=10, pady=4)
 
     name_var = tk.StringVar()
-    hud_var = tk.StringVar(value="HUD 预览: -")
+    hud_var = tk.StringVar()
+    syncing = [False]
 
-    ttk.Label(edit_fr, text="当前槽位名称:").pack(side=tk.LEFT)
-    name_entry = ttk.Entry(edit_fr, textvariable=name_var, width=26)
-    name_entry.pack(side=tk.LEFT, padx=(6, 10))
-    ttk.Label(edit_fr, textvariable=hud_var, foreground="#0066cc", font=("Consolas", 10, "bold")).pack(side=tk.LEFT, padx=(0, 12))
-    ttk.Label(edit_fr, text="提示: 直接写英文名(如 Gold 200 -> 6:GOL)，或写 6:GLD 精确指定 HUD 显示",
+    ttk.Label(edit_fr, text="槽位名称:").pack(side=tk.LEFT)
+    name_entry = ttk.Entry(edit_fr, textvariable=name_var, width=22)
+    name_entry.pack(side=tk.LEFT, padx=(4, 12))
+
+    ttk.Label(edit_fr, text="相机 HUD 显示(<=5字):").pack(side=tk.LEFT)
+    hud_entry = ttk.Entry(edit_fr, textvariable=hud_var, width=10, font=("Consolas", 10, "bold"))
+    hud_entry.pack(side=tk.LEFT, padx=(4, 10))
+
+    ttk.Label(edit_fr, text="支持 0-9 / A-Z / : (如 1:CC、6:GLD，直接填 CC 会自动加槽位号)",
               foreground="#555555").pack(side=tk.LEFT)
 
     # Export bar
@@ -323,27 +328,63 @@ def launch_gui():
 
     def on_select(_evt):
         idx = get_sel_index()
-        if idx is None or idx >= len(slots):
-            name_var.set("")
-            hud_var.set("HUD 预览: -")
-            return
-        nm = slots[idx]["name"]
-        name_var.set(nm)
-        hud_var.set(f"HUD 预览: {preview_hud_tag(idx, nm)}")
+        syncing[0] = True
+        try:
+            if idx is None or idx >= len(slots):
+                name_var.set("")
+                hud_var.set("")
+                return
+            nm = slots[idx]["name"]
+            name_var.set(nm)
+            hud_var.set(preview_hud_tag(idx, nm))
+        finally:
+            syncing[0] = False
 
     def on_name_change(*_args):
+        if syncing[0]:
+            return
         idx = get_sel_index()
         if idx is None or idx >= len(slots):
             return
-        raw = name_var.get()
-        clean = sanitize_sd_name(raw)
+        clean = sanitize_sd_name(name_var.get())
         slots[idx]["name"] = clean
         hud = preview_hud_tag(idx, clean)
-        hud_var.set(f"HUD 预览: {hud}")
+        syncing[0] = True
+        try:
+            hud_var.set(hud)
+        finally:
+            syncing[0] = False
         tree.item(str(idx), values=(f"槽位 {idx + 1}", clean, hud, slots[idx]["source"]))
+
+    def on_hud_change(*_args):
+        if syncing[0]:
+            return
+        idx = get_sel_index()
+        if idx is None or idx >= len(slots):
+            return
+        raw = hud_var.get().upper()
+        filtered = "".join(ch for ch in raw if ch in HUD_VALID)[:5]
+        # Encode into QLU40.BIN name so firmware hud_set_dynamic displays exact tag
+        if not filtered:
+            sd_name = ""
+            actual_hud = f"{idx + 1}:LUT"
+        elif filtered.startswith("-") or (len(filtered) >= 2 and filtered[1] == ":"):
+            sd_name = filtered
+            actual_hud = preview_hud_tag(idx, sd_name)
+        else:
+            sd_name = f"{idx + 1}:{filtered[:3]}"
+            actual_hud = preview_hud_tag(idx, sd_name)
+        slots[idx]["name"] = sd_name
+        syncing[0] = True
+        try:
+            name_var.set(sd_name)
+        finally:
+            syncing[0] = False
+        tree.item(str(idx), values=(f"槽位 {idx + 1}", sd_name, actual_hud, slots[idx]["source"]))
 
     tree.bind("<<TreeviewSelect>>", on_select)
     name_var.trace_add("write", on_name_change)
+    hud_var.trace_add("write", on_hud_change)
 
     def add_lut_files():
         if len(slots) >= 8:
