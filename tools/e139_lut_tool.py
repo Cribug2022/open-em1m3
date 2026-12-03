@@ -43,6 +43,16 @@ except Exception:
 HUD_VALID = set("0123456789-:ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
 CUSTOM_RECIPES = {
+    "cl_chrome": {
+        "hue":   [-2, -1, 0, 0, 3, 1, -2, -4, -2, 2, 0, -2],
+        "light": [-1, -1, 0, -1, -1, -1, -1, -1, -1, -1, -2, -1],
+        "sat":   [-2, -1, -1, -1, -1, -3, -3, -3, -1, -3, -4, -4],
+    },
+    "cl_neg": {
+        "hue":   [0, -1, 0, 0, 7, 6, -4, -3, 6, 7, 5, 0],
+        "light": [-2, -3, -3, -2, -1, 1, 1, 1, -1, -3, -5, -4],
+        "sat":   [-3, -2, -2, 0, -1, -5, -2, -2, -1, -4, -4, -4],
+    },
     "ricoh_neg": {
         "hue":        [0, 1, 0, -1, 0, 0, -2, -2, 1, 2, 1, -1],
         "light":      [1, 1, 0, 0, 0, 0, 1, 1, 0, -1, -1, 0],
@@ -60,6 +70,26 @@ CUSTOM_RECIPES = {
         "highlights": {"color": "yellow", "strength": 1},
         "blacks":     -1,
         "whites":     1,
+    },
+    "portra": {
+        "hue":   [1, 1, 0, 0, 0, 0, 1, 0, 0, 0, -2, -2],
+        "light": [1, 1, 1, 0, 0, 0, -1, 0, 0, 0, 0, 0],
+        "sat":   [-1, 0, 0, -1, -1, -2, -2, -2, -2, -3, -3, -2],
+    },
+    "gold": {
+        "hue":   [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -2, -2],
+        "light": [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "sat":   [4, 2, 0, 0, -1, -1, -2, -2, -3, -2, 0, 2],
+    },
+    "kchrome": {
+        "hue":   [0, 0, 0, 0, 1, 0, -1, -2, -1, 1, -1, -1],
+        "light": [-1, -2, -2, -2, -1, -1, -2, -1, -1, -1, -2, -2],
+        "sat":   [1, 1, 2, 2, 0, -1, 1, 1, 0, -1, -1, 0],
+    },
+    "cinestill": {
+        "hue":   [0, 0, -1, 0, 0, 0, 0, -2, -2, 0, 2, 0],
+        "light": [0, 0, 2, 2, 0, 0, -1, 0, 0, 0, 0, 0],
+        "sat":   [-1, 0, 2, 3, 0, 0, 2, 2, 2, -1, -2, -2],
     },
 }
 
@@ -202,7 +232,9 @@ def convert_and_export(slots, out_dir: Path, quality: str = "fast", log=print):
 
 
 def run_self_test(out_dir: Path):
-    """CLI self-test: create synthetic .cube + .xmp, convert with custom names, export & verify CRC32."""
+    """CLI self-test: verify all 8 default presets + synthetic .cube/.xmp export & CRC32."""
+    defaults = build_default_presets()
+    assert len(defaults) == 8, f"Expected 8 default presets, got {len(defaults)}"
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
