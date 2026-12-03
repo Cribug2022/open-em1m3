@@ -62,8 +62,8 @@ CUSTOM_RECIPES = {
 }
 
 DEFAULT_FILM_PRESETS = [
-    ("cchrome",   "Classic Chrome", {}),
-    ("cneg",      "Classic Neg",    {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": 1}),
+    ("cl_chrome", "Classic Chrome", {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
+    ("cl_neg",    "Classic Neg",    {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
     ("ricoh_neg", "Ricoh Neg",      {}),
     ("ricoh_pos", "Ricoh Pos",      {}),
     ("portra",    "Portra 400",     {"highlights": {"color": "yellow", "strength": 1}, "blacks": 1, "whites": -1}),
