@@ -269,20 +269,21 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     #     (Note: OK key 0x02000004/0x02010004 and S1/S2 0x02000100/01 are handled atomically in va_s1_pass @ 0x600467f3!)
     va_card_draw = None
     va_card_clear = None
+    va_card_draw_buf = None
     if nova_card:
         sys.path.insert(0, str(ROOT / "tools"))
         import nova_lut_card
         # Place NOVA OSD1 LUT Switcher Card inside REAL-HARDWARE-PROVEN Bank 1 (0x60247500..0x60248f00),
-        # loaded cleanly by loader_bank1 (0x60046584 -> 0x60249000)! Never put code past Bank 3 0x607f2000!
+        # loaded cleanly by loader_bank1 (0x60046584 -> 0x60249100)! Never put code past Bank 3 0x607f2000!
         card_va = 0x60247500
-        card_payload, va_card_draw, va_card_clear = nova_lut_card.assemble_nova_lut_card(card_va)
+        card_payload, va_card_draw, va_card_clear, va_card_draw_buf = nova_lut_card.assemble_nova_lut_card(card_va)
         c_off = card_va - BASE
-        check(card_va + len(card_payload) <= 0x60249000,
-              f"NOVA card payload ({len(card_payload)}B) exceeds Bank 1 0x60249000 limit")
+        check(card_va + len(card_payload) <= 0x60248f00,
+              f"NOVA card payload ({len(card_payload)}B) exceeds Bank 1 0x60248f00 limit")
         check(all(b == 0xFF for b in img[c_off:c_off + len(card_payload)]),
               f"Bank 1 cave 0x{card_va:08x}..0x{card_va+len(card_payload):08x} not free 0xFF")
         img[c_off:c_off + len(card_payload)] = card_payload
-        log(f"  [NOVA-CARD] OSD1 LUT Switcher Card @ Bank1 0x{card_va:08x} ({len(card_payload)}B, draw=0x{va_card_draw:08x}, clear=0x{va_card_clear:08x})")
+        log(f"  [NOVA-CARD] OSD1 LUT Switcher Card @ Bank1 0x{card_va:08x} ({len(card_payload)}B, draw=0x{va_card_draw:08x}, draw_buf=0x{va_card_draw_buf:08x}, clear=0x{va_card_clear:08x})")
 
     va_dpad = 0x607f1b00
     s_dp = bytearray()
@@ -737,15 +738,15 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # 100% PASS-THROUGH (d1 already 0x77!)
         place_stub(va_s1_pass, s_s1, 0x140)
 
-        # (d4) va_osd1_flip @ 0x60248e00 (INSIDE Bank 1 < 0x60249000! Hooked at 0x601a9a24 OSD1 DMA12 commit!)
+        # (d4) va_osd1_flip @ 0x60248f00 (INSIDE Bank 1 < 0x60249100! Hooked at 0x601a9a24 OSD1 DMA12 commit!)
         #      Every time stock Live View redraws & flips OSD1 (60fps metering/histogram/AF updates!),
-        #      if lut_overlay_active (bit6) == 1, re-composite our LUT Switcher Card right before
-        #      `MOV 0x9c000044, a0; MOV d0, (a0)` so Live View can NEVER erase or flicker the card!
-        va_osd1_flip = 0x60248e00
+        #      if lut_overlay_active (bit6) == 1, re-composite our LUT Switcher Card DIRECTLY INTO `d0`
+        #      (the exact OSD1 buffer about to be flipped to 0x9c000044 — zero hardcoded buffer addresses!)
+        va_osd1_flip = 0x60248f00
         check(all(b == 0xFF for b in img[va_osd1_flip - BASE:va_osd1_flip - BASE + 0x100]),
               f"Bank 1 cave 0x{va_osd1_flip:08x}..0x{va_osd1_flip+0x100:08x} not free 0xFF")
         s_of = bytearray()
-        # Save d0..d3, a0..a3 (36B frame; (0, SP) reserved for CALL ret!)
+        # Save d0..d3, a0..a3 (36B frame; (0, SP) reserved for CALL ret; (4, SP) holds d0 = target OSD1 buf!)
         s_of += b"\xf8\xfe\xdc"
         s_of += b"\x42\x04\x46\x08\x4a\x0c\x4e\x10"
         s_of += b"\x43\x14\x47\x18\x4b\x1c\x4f\x20"
@@ -759,7 +760,9 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_of += b"\xf8\x40\x1c"                             # MOVBU (28, a0), d0
         s_of += b"\xf8\xec\x40"                             # BTST 0x40, d0 (lut_overlay_active?)
         b_of_d3 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done
-        # Overlay active! Draw current LUT state (ON slot 0..7 or OFF 0xFF) onto OSD1!
+        # Load target OSD1 buffer ptr from (4, SP) into a2 (exact d0 being flipped to DMA12!)
+        s_of += b"\x5e\x04"                                 # MOV (4, SP), a2
+        # Overlay active! Draw current LUT state (ON slot 0..7 or OFF 0xFF) directly into a2!
         s_of += b"\xf8\xec\x10"                             # BTST 0x10, d0 (LUT ON?)
         b_of_off = len(s_of); s_of += b"\xc8\x00"           # BEQ of_draw_off
         s_of += b"\xf8\xe0\x0f\xf1\xe1"                     # d0 = slot 0..7; a1 = slot
@@ -769,14 +772,16 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_of += b"\xfa\x20\xfc\x3f"                         # a0 = chunk2
         s_of += b"\xb0\x00"                                 # CMP 0, a0 (safety guard)
         b_of_d5 = len(s_of); s_of += b"\xc8\x00"
+        s_of += b"\x85\x14\xf2\x44\xfc\xc0\xa0\x28\x00\x00\xf1\x60" #? keep exact fa c0 a0 28!
+        s_of = s_of[:-12]
         s_of += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60" # a0 = &NAMES[slot]
         s_of += b"\xf1\xd4"                                 # d0 = slot
-        s_of += _call32(va_osd1_flip + len(s_of), va_card_draw, 0x00, 0x00)
+        s_of += _call32(va_osd1_flip + len(s_of), va_card_draw_buf, 0x00, 0x00)
         b_of_d6 = len(s_of); s_of += b"\xca\x00"            # BRA of_done
         of_draw_off = len(s_of)
         s_of[b_of_off + 1] = (of_draw_off - b_of_off) & 0xFF
         s_of += b"\x80\xff\xfa\xe0\xff\x00"                 # d0 = 0xFF (OFF)
-        s_of += _call32(va_osd1_flip + len(s_of), va_card_draw, 0x00, 0x00)
+        s_of += _call32(va_osd1_flip + len(s_of), va_card_draw_buf, 0x00, 0x00)
         of_done = len(s_of)
         for b_d in (b_of_d1, b_of_d2, b_of_d3, b_of_d4, b_of_d5, b_of_d6):
             check(0 < of_done - b_d < 127, f"osd1_flip branch overflow: {of_done - b_d}")
@@ -804,10 +809,10 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         patch_site(0x613a0470, "82dd071846ff0000", _jmp32(0x613a0470, va_step9) + b"\xcb\xcb\xcb", "ui_dial_step_9state")
         patch_site(0x600467f3, "fca9caa862a2", _jmp32(0x600467f3, va_s1_pass) + b"\xcb", "uiin_s1_passthrough")
         patch_site(0x601a9a24, "fcdc4400009c", _jmp32(0x601a9a24, va_osd1_flip) + b"\xcb", "osd1_flip_compositor")
-        # Extend real-hardware-proven loader_bank1 (0x60046584) from 0x602474c0 -> 0x60249000
-        # so nova_lut_card (0x60247500..0x60248dc8) is loaded into permanent DRAM at boot!
-        patch_site(0x60046584, "fcccc0742460", bytes.fromhex("fccc00902460"), "loader_bank1_nova_card")
-        log("  [TOGGLE] LUMIX S9 Toggle Mode active (100% Bank1-loaded: s1_pass @ 0x60247380, card @ 0x60247500, loader_bank1 -> 0x60249000)")
+        # Extend real-hardware-proven loader_bank1 (0x60046584) from 0x602474c0 -> 0x60249100
+        # so nova_lut_card (0x60247500..0x60248e50) + va_osd1_flip (0x60248f00) are loaded at boot!
+        patch_site(0x60046584, "fcccc0742460", bytes.fromhex("fccc00912460"), "loader_bank1_nova_card")
+        log("  [TOGGLE] LUMIX S9 Toggle Mode active (100% Bank1-loaded: s1_pass @ 0x60247380, card @ 0x60247500, osd1_flip @ 0x60248f00, loader_bank1 -> 0x60249100)")
 
     # sd_ind HUD: fid=17 + width=112px + live dynamic name from SD QLU40.BIN
     patch_site(0x61640752, "8f30", b"\x8f\x70", "sd_ind_width_tft")

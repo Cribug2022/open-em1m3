@@ -541,6 +541,47 @@ def assemble_nova_lut_card(base_va):
     align4()
 
     # =========================================================================
+    # Public Entry 1b: va_draw_buf(d0=slot, a0=name_ptr, a2=raw_buf_va)
+    # Draws directly into caller-supplied OSD1 buffer `a2` (e.g. `d0` at 0x601a9a24 flip!).
+    # Works with ANY real-hardware OSD1 buffer address (0x8xxxxxxx or 0xAxxxxxxx -> uncached).
+    # Preserves ALL registers (d0..d3, a0..a3)!
+    # =========================================================================
+    va_draw_buf = base_va + len(buf)
+    s = bytearray()
+    s += b"\xf8\xfe\xdc"                        # ADD -36, SP
+    s += b"\x42\x04\x46\x08\x4a\x0c\x4e\x10"    # save d0..d3
+    s += b"\x43\x14\x47\x18\x4b\x1c\x4f\x20"    # save a0..a3
+    # Validate a2 is DRAM (0x80000000..0xbfffffff) and force uncached (|= 0x20000000)
+    s += b"\xf1\xd8"                            # MOV a2, d0
+    s += b"\xfc\xe0\x00\x00\x00\xc0"            # AND 0xC0000000, d0
+    s += b"\xfc\xc8\x00\x00\x00\x80"            # CMP 0x80000000, d0
+    b_db_end = len(s); s += b"\xc9\x00"         # BNE db_end
+    s += b"\xf1\xd8"                            # MOV a2, d0
+    s += b"\xfc\xe4\x00\x00\x00\x20"            # OR 0x20000000, d0 (ensure uncached KSEG1!)
+    s += b"\xf1\xe2"                            # MOV d0, a2
+    # Program unused OSD1 palette slot 20 (0x14) in both VSC banks to #D4FF00 (0x1f7f07d5)
+    s += b"\xfc\xcc\xd5\x07\x7f\x1f"            # MOV 0x1f7f07d5, d0
+    s += b"\xfc\x81\x50\x08\x00\x9c"            # MOV d0, (0x9c000850)
+    s += b"\xfc\x81\x50\x0a\x00\x9c"            # MOV d0, (0x9c000a50)
+    # Offset a2 += CARD_Y * 1152 + 150
+    s += b"\x2e\x80\x04"                        # MOV 1152, d2 (stride)
+    s += b"\xfc\xc0" + struct.pack("<I", CARD_Y * 1152 + 150)  #? No: MOV imm32, d0 + ADD d0, a2!
+    s = s[:-6]
+    s += b"\xfc\xcc" + struct.pack("<I", CARD_Y * 1152 + 150)  # MOV (CARD_Y*1152+150), d0
+    s += b"\xf1\x62"                            # ADD d0, a2 (card top-left in target buf!)
+    s += b"\x58\x04\x5c\x14"                    # reload d0=slot, a0=name_ptr
+    s += _call32(va_draw_buf + len(s), va_draw_one, 0x00, 0x00)
+    db_end = len(s)
+    assert 0 < db_end - b_db_end < 127
+    s[b_db_end + 1] = (db_end - b_db_end) & 0xFF
+    s += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"
+    s += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"
+    s += b"\xf8\xfe\x24"
+    s += b"\xdf\x00\x00"
+    buf.extend(s)
+    align4()
+
+    # =========================================================================
     # Public Entry 2: va_clear_card()
     # Clears the 420x96 card rect to COL_TRANS (0x1F) on both OSD1 buffers.
     # Preserves ALL registers (d0..d3, a0..a3)! Leaves (0, SP) free for CALL ret!
@@ -575,9 +616,9 @@ def assemble_nova_lut_card(base_va):
     buf.extend(s)
     align4()
 
-    return bytes(buf), va_draw_card, va_clear_card
+    return bytes(buf), va_draw_card, va_clear_card, va_draw_buf
 
 
 if __name__ == "__main__":
-    payload, v_draw, v_clr = assemble_nova_lut_card(0x607f1e00)
-    print(f"NOVA LUT Card payload: {len(payload)} bytes (draw=0x{v_draw:08x}, clear=0x{v_clr:08x})")
+    payload, v_draw, v_clr, v_dbuf = assemble_nova_lut_card(0x60247500)
+    print(f"NOVA LUT Card payload: {len(payload)} bytes (draw=0x{v_draw:08x}, clear=0x{v_clr:08x}, draw_buf=0x{v_dbuf:08x})")
