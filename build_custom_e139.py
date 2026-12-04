@@ -503,7 +503,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     #     - va_s1_pass       @ 0x60247380 (Bank 1 < 0x602474c0! ALWAYS loaded at early boot; hooked at 0x600467f3!)
     va_toggle_key = 0x607f1db0
     va_toggle_key_up = 0x607f1e80
-    va_step9 = 0x607f1ea0
+    va_step9 = 0x607f1eb0
     va_s1_pass = 0x60247380
     if nova_card and va_card_draw is not None:
         # (d1) va_toggle_key @ 0x607f1db0
@@ -534,9 +534,9 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_tk += bytes([0xf8, 0x54, PREV_LUT_OFF])           # MOVBU d1, (125, a0) (prev_lut_idx)
         s_tk += b"\xf8\xe0\xdf\xf8\xe4\x40"                 # AND ~0x20, d0; OR 0x40, d0
         s_tk += b"\xf8\x50\x1c"                             # MOVBU d0, (28, a0)
-        # Set anti-reentry cooldown (15 OSD1 flips ~0.3-0.5s on real 30-60fps LV) so async/bounced
-        # Down events after Key Up can NEVER immediately self-close the card!
-        s_tk += b"\x85\x0f" + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])  # MOV 15, d1; MOVBU d1, (144, a0)
+        # Lock cooldown at 0xFF while opening key is held; va_toggle_key_up starts 30-flip (~0.5s)
+        # post-release countdown so holding the key can NEVER drain the cooldown before release!
+        s_tk += b"\x85\xff" + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])  # MOV -1 (0xFF), d1; MOVBU d1, (144, a0)
         s_tk += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1 (HUD redraw)
         # Immediate OSD1 card draw so card appears with 0ms latency!
         s_tk += b"\xf8\xec\x10"                             # BTST 0x10, d0 (LUT ON?)
@@ -544,14 +544,18 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         # LUT ON -> d0 = slot (0..7), a0 = &NAMES[slot] (preserve callee-saved d2 using a1!)
         s_tk += b"\xf8\xe0\x0f"                             # d0 = slot 0..7
         s_tk += b"\xf1\xe1"                                 # MOV d0, a1 (save slot without clobbering d2!)
-        s_tk += b"\xf8\x20\x08\xfa\x20\xfc\x3f"             # a0 = bank_ptr -> chunk2
+        s_tk += b"\xf8\x20\x08\xb0\x00"                     # a0 = bank_ptr; CMP 0, a0
+        b_tk_np1 = len(s_tk); s_tk += b"\xc8\x00"           # BEQ tk_draw_off
+        s_tk += b"\xfa\x20\xfc\x3f\xb0\x00"                 # a0 = chunk2; CMP 0, a0
+        b_tk_np2 = len(s_tk); s_tk += b"\xc8\x00"           # BEQ tk_draw_off
         s_tk += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60" # a0 = &NAMES[slot]
         s_tk += b"\xf1\xd4"                                 # MOV a1, d0 (restore slot)
         s_tk += _call32(va_toggle_key + len(s_tk), va_card_draw, 0x00, 0x00)
         s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
         tk_draw_off = len(s_tk)
-        check(0 < tk_draw_off - b_tk_off < 127, f"tk_off branch overflow: {tk_draw_off - b_tk_off}")
-        s_tk[b_tk_off + 1] = (tk_draw_off - b_tk_off) & 0xFF
+        for b_o in (b_tk_off, b_tk_np1, b_tk_np2):
+            check(0 < tk_draw_off - b_o < 127, f"tk_off branch overflow: {tk_draw_off - b_o}")
+            s_tk[b_o + 1] = (tk_draw_off - b_o) & 0xFF
         s_tk += b"\x80\xff\xfa\xe0\xff\x00"                 # d0 = 0xFF (OFF)
         s_tk += _call32(va_toggle_key + len(s_tk), va_card_draw, 0x00, 0x00)
         s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
@@ -559,7 +563,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         tk_close = len(s_tk)
         check(0 < tk_close - b_tk_close < 127, f"tk_close branch overflow: {tk_close - b_tk_close}")
         s_tk[b_tk_close + 1] = (tk_close - b_tk_close) & 0xFF
-        # If cooldown > 0, swallow duplicate/bounced Down without closing!
+        # If cooldown != 0 (0xFF held or 1..30 post-release), swallow duplicate/bounced Down!
         s_tk += bytes([0xfa, 0x44, TOGGLE_COOLDOWN_OFF, 0x00])  # MOVBU (144, a0), d1
         s_tk += b"\xa5\x00"                                 # CMP 0, d1
         s_tk += b"\xc8\x07"                                 # BEQ +7 (cooldown expired -> close!)
@@ -572,16 +576,22 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
         place_stub(va_toggle_key, s_tk, 0xd0)
 
-        # (d1b) va_toggle_key_up @ 0x607f1e50 (clear LUT_KEY_HELD_OFF & swallow key-up!)
+        # (d1b) va_toggle_key_up @ 0x607f1e70 (clear LUT_KEY_HELD_OFF, arm 30-flip post-release cooldown, swallow!)
         s_tku = bytearray()
         s_tku += _call32(va_toggle_key_up + len(s_tku), 0x60801c78, 0x00, 0x00)
         s_tku += b"\xb0\x00"
         b_tku_sw = len(s_tku); s_tku += b"\xc8\x00"
         s_tku += b"\x00" + bytes([0xf8, 0x50, LUT_KEY_HELD_OFF])
+        # If cooldown == 0xFF (end of opening press), arm 30-flip (~0.5s) post-release cooldown!
+        s_tku += bytes([0xfa, 0x44, TOGGLE_COOLDOWN_OFF, 0x00])  # MOVBU (144, a0), d1
+        s_tku += b"\xfa\xc9\xff\x00"                        # CMP 255, d1
+        b_tku_ncd = len(s_tku); s_tku += b"\xc9\x00"        # BNE tku_sw
+        s_tku += b"\x85\x1e" + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])  # MOV 30, d1; MOVBU d1, (144, a0)
         tku_sw = len(s_tku)
         s_tku[b_tku_sw + 1] = (tku_sw - b_tku_sw) & 0xFF
+        s_tku[b_tku_ncd + 1] = (tku_sw - b_tku_ncd) & 0xFF
         s_tku += _jmp32(va_toggle_key_up + len(s_tku), 0x613a0467)
-        place_stub(va_toggle_key_up, s_tku, 0x20)
+        place_stub(va_toggle_key_up, s_tku, 0x30)
 
         # (d2) va_step9 @ 0x607f1e60 (9-state OFF <-> 1..8 cycle; ABI: d0=delta, RET [d2,d3], 12)
         s_s9 = bytearray()
@@ -675,14 +685,12 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         b_s1_h5 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
         s_s1 += b"\xfc\xcb\x04\x00\x01\x02"                 # CMP 0x02010004, d3 (OK Up?)
         b_s1_h6 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
-        # Mode Dial (0x020219xx): test (d3 & 0xFFFFFF00) == 0x02021900 (using d0, restored below!)
-        s_s1 += b"\x8c\xfc\xe0\x00\xff\xff\xff\xfc\xc8\x00\x19\x02\x02"
-        s_s1 += b"\xc8\x08"                                 # BEQ s1_enter (skip 1B+5B? restore d0=d3 first!)
-        s_s1 += b"\x8c"                                     # MOV d3, d0 (restore d0 = event code!)
-        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # Fast PASS-THROUGH for all other events!
+        # Mode Dial (exact 0x02021901 only! Never wildcard 0x020219xx — other 0x19xx switches exist on E139!)
+        s_s1 += b"\xfc\xcb\x01\x19\x02\x02"                 # CMP 0x02021901, d3 (Mode Dial?)
+        b_s1_h7 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
+        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # Fast PASS-THROUGH (ZERO registers modified!)
         s1_enter = len(s_s1)
-        s_s1 += b"\x8c"                                     # MOV d3, d0 (ensure d0 = event code before save!)
-        for b_h in (b_s1_h1, b_s1_h2, b_s1_h3, b_s1_h4, b_s1_h5, b_s1_h6):
+        for b_h in (b_s1_h1, b_s1_h2, b_s1_h3, b_s1_h4, b_s1_h5, b_s1_h6, b_s1_h7):
             check(0 < s1_enter - b_h < 127, f"s1_enter branch overflow: {s1_enter - b_h}")
             s_s1[b_h + 1] = (s1_enter - b_h) & 0xFF
         # Save d0..d3, a0..a3 (36B frame; (0, SP) reserved for CALL ret!)
@@ -754,9 +762,17 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_of += b"\xf8\x40\x1c"                             # MOVBU (28, a0), d0
         s_of += b"\xf8\xec\x40"                             # BTST 0x40, d0 (lut_overlay_active?)
         b_of_d3 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done
-        # Decrement anti-reentry cooldown (144, a0) once per OSD1 flip if > 0
+        # Decrement anti-reentry cooldown (144, a0) once per OSD1 flip ONLY when 0 < cd < 0xFF
+        # (0xFF means opening LUT key is still physically held; va_toggle_key_up arms 30 on Key Up!)
         s_of += bytes([0xfa, 0x44, TOGGLE_COOLDOWN_OFF, 0x00])  # MOVBU (144, a0), d1
-        s_of += b"\xa5\x00\xc8\x08\x29\xff" + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])
+        s_of += b"\xa5\x00"                                 # CMP 0, d1
+        b_cd_s1 = len(s_of); s_of += b"\xc8\x00"            # BEQ cd_done
+        s_of += b"\xfa\xc9\xff\x00"                         # CMP 255, d1 (0xFF = held!)
+        b_cd_s2 = len(s_of); s_of += b"\xc8\x00"            # BEQ cd_done
+        s_of += b"\x29\xff" + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])  # ADD -1, d1; store
+        cd_done = len(s_of)
+        s_of[b_cd_s1 + 1] = (cd_done - b_cd_s1) & 0xFF
+        s_of[b_cd_s2 + 1] = (cd_done - b_cd_s2) & 0xFF
         # Load target OSD1 buffer ptr from (4, SP) into a2 (exact d0 being flipped to DMA12!)
         s_of += b"\x5e\x04"                                 # MOV (4, SP), a2
         # Overlay active! Draw current LUT state (ON slot 0..7 or OFF 0xFF) directly into a2!
