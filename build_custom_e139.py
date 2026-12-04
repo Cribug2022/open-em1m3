@@ -206,6 +206,9 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
          AND add hold + D-pad Left/Right (0x01000012 / 0x01000016) prev/next switching!
     """
     DPAD_HELD_OFF = 124       # 0x7c: 1B debounce flag inside 16KB uncached QSC4 RAM (0xa1xxxxxx)
+    PREV_LUT_OFF = 125        # 0x7d: 1B saved prev_lut_idx (ON/OFF + slot) on Toggle open
+    LUT_KEY_HELD_OFF = 126    # 0x7e: 1B edge-latch for LUT key Down/Up (Olympus dispatches key 6x!)
+    OK_SWALLOW_OFF = 127      # 0x7f: 1B latch so all 6 OK:down hits are swallowed without opening SCP
     HUD_BUF_OFF = 128         # 0x80: 12B UTF-16LE dynamic HUD buffer inside uncached QSC4 RAM
 
     # --- 1. Fix H1 left-tab preview blank row (sibling 0x13ce H1 group descriptors) ---
@@ -258,8 +261,25 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         check(len(data) <= max_len, f"Stub @ 0x{va:08x} size {len(data)} > {max_len}")
         img[va - BASE:va - BASE + len(data)] = data
 
-    # (a) dpad_lr_hook @ 0x607f1b00 (hooked at 0x613a03d6 when custom LUT key is HELD)
-    #     d3 = raw key: 0x01000012=LeftDn, 0x01000013=LeftUp, 0x01000016=RightDn, 0x01000017=RightUp
+    # (a) dpad_lr_hook @ 0x607f1b00 (hooked at 0x613a03d6 when lut_overlay_active / key-held bit6 == 1)
+    #     d3 = raw key:
+    #       0x01000012=LeftDn, 0x01000013=LeftUp, 0x01000016=RightDn, 0x01000017=RightUp -> step LUT & swallow!
+    #       Other keys (MENU 0x0100001E, PLAY 0x01000022, Mode Dial 0x01000006, etc.):
+    #         clear lut_overlay_active + clear OSD1 card + pass through to 0x613a03dc!
+    #     (Note: OK key 0x02000004/0x02010004 and S1/S2 0x02000100/01 are handled atomically in va_s1_pass @ 0x600467f3!)
+    va_card_draw = None
+    va_card_clear = None
+    if nova_card:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import nova_lut_card
+        card_va = 0x607f2000
+        card_payload, va_card_draw, va_card_clear = nova_lut_card.assemble_nova_lut_card(card_va)
+        c_off = card_va - BASE
+        check(all(b == 0xFF for b in img[c_off:c_off + len(card_payload)]),
+              f"PRE_BLOB_A cave 0x{card_va:08x}..0x{card_va+len(card_payload):08x} not free 0xFF")
+        img[c_off:c_off + len(card_payload)] = card_payload
+        log(f"  [NOVA-CARD] OSD1 LUT Switcher Card @ 0x{card_va:08x} ({len(card_payload)}B, draw=0x{va_card_draw:08x}, clear=0x{va_card_clear:08x})")
+
     va_dpad = 0x607f1b00
     s_dp = bytearray()
     s_dp += b"\xfc\xcb\x12\x00\x00\x01"                     # CMP 0x01000012, d3 (Left Down?)
@@ -270,12 +290,17 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     b_lup = len(s_dp); s_dp += b"\xc8\x00"                  # BEQ is_lr_up
     s_dp += b"\xfc\xcb\x17\x00\x00\x01"                     # CMP 0x01000017, d3 (Right Up?)
     b_rup = len(s_dp); s_dp += b"\xc8\x00"                  # BEQ is_lr_up
-    # Other key -> clear dpad debounce + stock clear bit6/bit5 & pass through to 0x613a03dc
+    # Other key (MENU / PLAY / Mode Dial / etc.) -> clear debounce/latches, clear bit6/5, clear card, pass through!
     s_dp += b"\x00"                                         # CLR d0
     s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])              # MOVBU d0, (124, a0)
-    s_dp += b"\xf8\xe1\x9f"                                 # AND -97, d1
+    if nova_card and va_card_clear is not None:
+        s_dp += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
+    s_dp += b"\xf8\xe1\x9f"                                 # AND -97, d1 (clear bit6 & bit5)
     s_dp += b"\xf8\x54\x1c"                                 # MOVBU d1, (28, a0)
-    s_dp += _jmp32(va_dpad + len(s_dp), 0x613a03dc)
+    if nova_card and va_card_clear is not None:
+        s_dp += _call32(va_dpad + len(s_dp), va_card_clear, 0x00, 0x00)
+        s_dp += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1 (HUD redraw)
+    s_dp += _jmp32(va_dpad + len(s_dp), 0x613a03dc)         # PASS THROUGH to stock!
     is_lr_up = len(s_dp)
     s_dp += b"\x00"                                         # CLR d0
     s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])              # MOVBU d0, (124, a0)
@@ -296,7 +321,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])              # MOVBU d0, (124, a0)
     # d0 is already +1 (next LUT)!
     do_step = len(s_dp)
-    s_dp += _call32(va_dpad + len(s_dp), 0x613a0470, 0xC0, 0x0C)  # CALL stock dial_step [d2,d3], 12
+    s_dp += _call32(va_dpad + len(s_dp), 0x613a0470, 0xC0, 0x0C)  # CALL dial_step [d2,d3], 12
     s_dp += _call32(va_dpad + len(s_dp), 0x60801c78, 0x00, 0x00)  # reload a0 = QSC4
     s_dp += b"\xb0\x00"                                     # CMP 0, a0
     b_sw3 = len(s_dp); s_dp += b"\xc8\x00"                  # BEQ swallow
@@ -305,29 +330,11 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     s_dp += b"\xf8\x54\x1d"                                 # MOVBU d1, (29, a0)
     swallow = len(s_dp)
     s_dp += _jmp32(va_dpad + len(s_dp), 0x613a0467)         # swallow key (no AF move!)
-    s_dp[b_ldn + 1] = is_left_dn - b_ldn
-    s_dp[b_rdn + 1] = is_right_dn - b_rdn
-    s_dp[b_lup + 1] = is_lr_up - b_lup
-    s_dp[b_rup + 1] = is_lr_up - b_rup
-    s_dp[b_sw1 + 1] = swallow - b_sw1
-    s_dp[b_go + 1] = do_step - b_go
-    s_dp[b_sw2 + 1] = swallow - b_sw2
-    s_dp[b_sw3 + 1] = swallow - b_sw3
+    for b_idx, tgt in [(b_ldn, is_left_dn), (b_rdn, is_right_dn), (b_lup, is_lr_up), (b_rup, is_lr_up),
+                       (b_sw1, swallow), (b_go, do_step), (b_sw2, swallow), (b_sw3, swallow)]:
+        check(0 < tgt - b_idx < 127, f"dpad branch overflow: {tgt - b_idx}")
+        s_dp[b_idx + 1] = (tgt - b_idx) & 0xFF
     place_stub(va_dpad, s_dp, 0x100)
-
-    # Optional: assemble Lumix NOVA-style Live View OSD1 LUT Switcher Card @ 0x607f1e00
-    va_card_draw = None
-    va_card_clear = None
-    if nova_card:
-        sys.path.insert(0, str(ROOT / "tools"))
-        import nova_lut_card
-        card_va = 0x607f1e00
-        card_payload, va_card_draw, va_card_clear = nova_lut_card.assemble_nova_lut_card(card_va)
-        c_off = card_va - BASE
-        check(all(b == 0xFF for b in img[c_off:c_off + len(card_payload)]),
-              f"PRE_BLOB_A cave 0x{card_va:08x}..0x{card_va+len(card_payload):08x} not free 0xFF")
-        img[c_off:c_off + len(card_payload)] = card_payload
-        log(f"  [NOVA-CARD] OSD1 LUT Switcher Card @ 0x{card_va:08x} ({len(card_payload)}B, draw=0x{va_card_draw:08x}, clear=0x{va_card_clear:08x})")
 
     # (b) hud_set_dynamic @ 0x607f1c00 (reads live ASCII name from SD QLU40.BIN chunk2+10400+slot*20 -> UTF-16LE @ a2+128)
     #     Preserves d3 (HUD width!), a2 (QSC4), a3 (widget); writes UTF-16LE ptr to (12, SP).
@@ -357,13 +364,13 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     has_name = len(s_hs)
     s_hs[b_has_name + 1] = (has_name - b_has_name) & 0xFF
     if nova_card and va_card_draw is not None:
-        # In NOVA card mode, replace the old 4:RIC corner text completely:
-        #   - LUT key HELD -> draw NOVA OSD1 Switcher Card & hide old a3 text widget
-        #   - LUT key RELEASED -> clear NOVA card & hide old a3 text widget
-        va_hrst = 0x607f1d80
-        va_hrst_hide_only = va_hrst + 7  # right after the 7-byte CALL va_card_clear in hud_rst!
+        # In NOVA card Toggle mode, replace the old 4:RIC corner text completely:
+        #   - lut_overlay_active (bit6) == 1 -> draw NOVA OSD1 Switcher Card & hide old a3 text widget
+        #   - lut_overlay_active (bit6) == 0 -> clear NOVA card & hide old a3 text widget
+        va_hrst = 0x607f1d40
+        va_hrst_hide_only = 0x607f1d80
         s_hs += b"\xf8\x42\x1c"                             # MOVBU (28, a2), d0
-        s_hs += b"\xf8\xe0\x60"                             # AND 0x60, d0
+        s_hs += b"\xf8\xe0\x40"                             # AND 0x40, d0 (lut_overlay_active?)
         s_hs += b"\xa0\x00"                                 # CMP 0, d0
         b_nc_clr = len(s_hs); s_hs += b"\xc8\x00"           # BEQ do_clear
         s_hs += b"\x88"                                     # MOV d2, d0 (slot 0..7; a0 = &NAMES[slot])
@@ -371,7 +378,8 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_hs += _jmp32(va_hset + len(s_hs), va_hrst_hide_only)
         do_clear = len(s_hs)
         s_hs[b_nc_clr + 1] = (do_clear - b_nc_clr) & 0xFF
-        s_hs += _jmp32(va_hset + len(s_hs), va_hrst)        # clear card + hide a3!
+        s_hs += _call32(va_hset + len(s_hs), va_card_clear, 0x00, 0x00)
+        s_hs += _jmp32(va_hset + len(s_hs), va_hrst_hide_only)
     # Prepare destination buffer a1 = a2 + 128 (12B in uncached QSC4 RAM)
     s_hs += b"\x99"                                         # MOV a2, a1
     s_hs += b"\xfa\xd1" + struct.pack("<H", HUD_BUF_OFF)    # ADD 128, a1
@@ -443,20 +451,250 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     s_hs[b_ok2 + 1] = (emit_ch - b_ok2) & 0xFF
     s_hs[b_sk3 + 1] = (copy_loop - b_sk3) & 0xFF
     s_hs[b_sk4 + 1] = (copy_loop - b_sk4) & 0xFF
-    place_stub(va_hset, s_hs, 0x180 if nova_card else 0xe0)
+    place_stub(va_hset, s_hs, 0x140 if nova_card else 0xe0)
 
-    # (c) hud_rst @ 0x607f1ce0 (or 0x607f1d80 in nova_card) (restore fid=25 when hiding HUD)
-    va_hrst = 0x607f1d80 if nova_card else 0x607f1ce0
+    # (c) hud_rst @ 0x607f1ce0 (or 0x607f1d40 in nova_card)
+    #     In nova_card Toggle mode:
+    #       - if lut_overlay_active (bit6 of (28, a2)) == 1 -> draw OFF (Stock) gray-badge card!
+    #       - else -> clear card!
+    #     va_hrst_hide_only @ 0x607f1d80 hides old a3 widget without touching OSD1 card.
+    va_hrst = 0x607f1d40 if nova_card else 0x607f1ce0
     s_hr = bytearray()
-    if nova_card and va_card_clear is not None:
+    if nova_card and va_card_draw is not None:
+        s_hr += b"\xf8\x42\x1c\xf8\xe0\x40\xa0\x00"         # MOVBU (28, a2), d0; AND 0x40, d0; CMP 0, d0
+        b_hr_clr = len(s_hr); s_hr += b"\xc8\x00"           # BEQ do_hr_clr
+        # Overlay active while LUT is OFF -> draw gray-badge OFF card (d0 = 0xFF)!
+        s_hr += b"\x80\xff"                                 # MOV -1, d0 (slot >= 8 -> OFF!)
+        s_hr += b"\xfa\xe0\xff\x00"                         # AND 0xFF, d0 (0x000000FF)
+        s_hr += _call32(va_hrst + len(s_hr), va_card_draw, 0x00, 0x00)
+        s_hr += _jmp32(va_hrst + len(s_hr), 0x607f1d80)
+        do_hr_clr = len(s_hr)
+        s_hr[b_hr_clr + 1] = (do_hr_clr - b_hr_clr) & 0xFF
         s_hr += _call32(va_hrst + len(s_hr), va_card_clear, 0x00, 0x00)
-    s_hr += b"\x80\x19"                                     # MOV 25, d0
-    s_hr += b"\xfa\x73\x80\x00"                             # MOVHU d0, (128, a3)
-    s_hr += b"\x00"                                         # CLR d0
-    s_hr += b"\x9c"                                         # MOV a3, a0
-    s_hr += _call32(va_hrst + len(s_hr), 0x60ead618, 0xE0, 0x10)
-    s_hr += _jmp32(va_hrst + len(s_hr), 0x616407ee)
-    place_stub(va_hrst, s_hr, 0x40 if nova_card else 0x20)
+        s_hr += _jmp32(va_hrst + len(s_hr), 0x607f1d80)
+        place_stub(va_hrst, s_hr, 0x40)
+        # Hide-only entry @ 0x607f1d80
+        va_hrst_hide = 0x607f1d80
+        s_ho = bytearray()
+        s_ho += b"\x80\x19\xfa\x73\x80\x00\x00\x9c"
+        s_ho += _call32(va_hrst_hide + len(s_ho), 0x60ead618, 0xE0, 0x10)
+        s_ho += _jmp32(va_hrst_hide + len(s_ho), 0x616407ee)
+        place_stub(va_hrst_hide, s_ho, 0x30)
+    else:
+        s_hr += b"\x80\x19"                                 # MOV 25, d0
+        s_hr += b"\xfa\x73\x80\x00"                         # MOVHU d0, (128, a3)
+        s_hr += b"\x00"                                     # CLR d0
+        s_hr += b"\x9c"                                     # MOV a3, a0
+        s_hr += _call32(va_hrst + len(s_hr), 0x60ead618, 0xE0, 0x10)
+        s_hr += _jmp32(va_hrst + len(s_hr), 0x616407ee)
+        place_stub(va_hrst, s_hr, 0x20)
+
+    # (d) LUMIX S9-style Toggle Mode stubs (only when nova_card=True):
+    #     - va_toggle_key    @ 0x607f1db0 (hooked at 0x613a03f5 LUT Key Down; lazy-loads QSC4 + edge-latched!)
+    #     - va_toggle_key_up @ 0x607f1e60 (hooked at 0x613a042d LUT Key Up; clears LUT_KEY_HELD_OFF & swallows!)
+    #     - va_step9         @ 0x607f1e80 (hooked at 0x613a0470 dial_step: 9-state OFF <-> 1..8 cycle!)
+    #     - va_s1_pass       @ 0x607f1f40 (hooked at 0x600467f3 UI_IN post: S1/S2 confirm + clear + 100% PASS-THROUGH!)
+    va_toggle_key = 0x607f1db0
+    va_toggle_key_up = 0x607f1e60
+    va_step9 = 0x607f1e80
+    va_s1_pass = 0x607f1f30
+    if nova_card and va_card_draw is not None:
+        # (d1) va_toggle_key @ 0x607f1db0
+        s_tk = bytearray()
+        s_tk += _call32(va_toggle_key + len(s_tk), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+        s_tk += b"\xb0\x00"                                 # CMP 0, a0
+        b_have_q = len(s_tk); s_tk += b"\xc9\x00"           # BNE have_qsc4
+        # Lazy-load QSC4 + SD QLU40.BIN on first press after boot (matches stock 0x613a0408!)
+        s_tk += _call32(va_toggle_key + len(s_tk), 0x61640599, 0xF0, 0x20)
+        s_tk += _call32(va_toggle_key + len(s_tk), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+        s_tk += b"\xb0\x00"                                 # CMP 0, a0
+        s_tk += b"\xc9\x07"                                 # BNE +7 (skip 5B JMP)
+        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
+        have_qsc4 = len(s_tk)
+        s_tk[b_have_q + 1] = (have_qsc4 - b_have_q) & 0xFF
+        # Edge-latch: Olympus dispatches a single key press to ~6 subscribers!
+        # Only act on Hit 1 (LUT_KEY_HELD_OFF == 0); swallow hits 2..6 immediately.
+        s_tk += bytes([0xf8, 0x40, LUT_KEY_HELD_OFF])       # MOVBU (126, a0), d0
+        s_tk += b"\xa0\x00"                                 # CMP 0, d0
+        s_tk += b"\xc8\x07"                                 # BEQ +7 (skip 5B JMP)
+        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
+        s_tk += b"\x80\x01" + bytes([0xf8, 0x50, LUT_KEY_HELD_OFF])  # latch = 1
+        s_tk += b"\xf8\x40\x1c"                             # MOVBU (28, a0), d0
+        s_tk += b"\xf8\xec\x40"                             # BTST 0x40, d0 (already active?)
+        b_tk_close = len(s_tk); s_tk += b"\xc9\x00"         # BNE tk_close
+        # --- Idle -> Active: save prev_lut_idx, set bit6, clear bit5, trigger HUD & draw card! ---
+        s_tk += b"\x81\xf8\xe1\x1f"                         # MOV d0, d1; AND 0x1F, d1
+        s_tk += bytes([0xf8, 0x54, PREV_LUT_OFF])           # MOVBU d1, (125, a0) (prev_lut_idx)
+        s_tk += b"\xf8\xe0\xdf\xf8\xe4\x40"                 # AND ~0x20, d0; OR 0x40, d0
+        s_tk += b"\xf8\x50\x1c"                             # MOVBU d0, (28, a0)
+        s_tk += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1 (HUD redraw)
+        # Immediate OSD1 card draw so card appears with 0ms latency!
+        s_tk += b"\xf8\xec\x10"                             # BTST 0x10, d0 (LUT ON?)
+        b_tk_off = len(s_tk); s_tk += b"\xc8\x00"           # BEQ tk_draw_off
+        # LUT ON -> d0 = slot (0..7), a0 = &NAMES[slot]
+        s_tk += b"\xf8\xe0\x0f"                             # d0 = slot 0..7
+        s_tk += b"\x82"                                     # MOV d0, d2 (save slot)
+        s_tk += b"\xf8\x20\x08\xfa\x20\xfc\x3f"             # a0 = bank_ptr -> chunk2
+        s_tk += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60" # a0 = &NAMES[slot]
+        s_tk += b"\x88"                                     # MOV d2, d0 (slot)
+        s_tk += _call32(va_toggle_key + len(s_tk), va_card_draw, 0x00, 0x00)
+        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
+        tk_draw_off = len(s_tk)
+        check(0 < tk_draw_off - b_tk_off < 127, f"tk_off branch overflow: {tk_draw_off - b_tk_off}")
+        s_tk[b_tk_off + 1] = (tk_draw_off - b_tk_off) & 0xFF
+        s_tk += b"\x80\xff\xfa\xe0\xff\x00"                 # d0 = 0xFF (OFF)
+        s_tk += _call32(va_toggle_key + len(s_tk), va_card_draw, 0x00, 0x00)
+        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
+        # --- Active -> Idle (2nd press of LUT key): confirm & clear card! ---
+        tk_close = len(s_tk)
+        check(0 < tk_close - b_tk_close < 127, f"tk_close branch overflow: {tk_close - b_tk_close}")
+        s_tk[b_tk_close + 1] = (tk_close - b_tk_close) & 0xFF
+        s_tk += b"\xf8\xe0\x9f\xf8\x50\x1c"                 # clear bit6 & bit5
+        s_tk += b"\x00" + bytes([0xf8, 0x50, DPAD_HELD_OFF])
+        s_tk += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
+        s_tk += _call32(va_toggle_key + len(s_tk), va_card_clear, 0x00, 0x00)
+        s_tk += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
+        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
+        place_stub(va_toggle_key, s_tk, 0xb0)
+
+        # (d1b) va_toggle_key_up @ 0x607f1e50 (clear LUT_KEY_HELD_OFF & swallow key-up!)
+        s_tku = bytearray()
+        s_tku += _call32(va_toggle_key_up + len(s_tku), 0x60801c78, 0x00, 0x00)
+        s_tku += b"\xb0\x00"
+        b_tku_sw = len(s_tku); s_tku += b"\xc8\x00"
+        s_tku += b"\x00" + bytes([0xf8, 0x50, LUT_KEY_HELD_OFF])
+        tku_sw = len(s_tku)
+        s_tku[b_tku_sw + 1] = (tku_sw - b_tku_sw) & 0xFF
+        s_tku += _jmp32(va_toggle_key_up + len(s_tku), 0x613a0467)
+        place_stub(va_toggle_key_up, s_tku, 0x20)
+
+        # (d2) va_step9 @ 0x607f1e60 (9-state OFF <-> 1..8 cycle; ABI: d0=delta, RET [d2,d3], 12)
+        s_s9 = bytearray()
+        s_s9 += b"\x82"                                     # MOV d0, d2 (save delta +1 / -1)
+        s_s9 += _call32(va_step9 + len(s_s9), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+        s_s9 += b"\xb0\x00"                                 # CMP 0, a0
+        b_s9_ret1 = len(s_s9); s_s9 += b"\xc8\x00"          # BEQ s9_ret
+        s_s9 += b"\xf8\x24\x08"                             # MOV (8, a0), a1 (bank_ptr)
+        s_s9 += b"\xf8\x4d\x24"                             # MOVBU (36, a1), d3 (count 1..8)
+        s_s9 += b"\xaf\x00"                                 # CMP 0, d3
+        b_s9_ret2 = len(s_s9); s_s9 += b"\xc8\x00"          # BEQ s9_ret
+        s_s9 += b"\xf8\x44\x1c"                             # MOVBU (28, a0), d1 (state byte)
+        # cur_idx in d0: 0 if OFF (bit4==0), else (d1 & 0x0F) + 1 (1..count)
+        s_s9 += b"\xf8\xed\x10"                             # BTST 0x10, d1
+        b_s9_cur_on = len(s_s9); s_s9 += b"\xc9\x00"        # BNE cur_on
+        s_s9 += b"\x00"                                     # CLR d0 (cur_idx = 0 = OFF)
+        b_s9_add = len(s_s9); s_s9 += b"\xca\x00"           # BRA do_add
+        cur_on = len(s_s9)
+        s_s9[b_s9_cur_on + 1] = (cur_on - b_s9_cur_on) & 0xFF
+        s_s9 += b"\x84\xf8\xe0\x0f\x28\x01"                 # MOV d1, d0; AND 0x0F, d0; ADD 1, d0
+        do_add = len(s_s9)
+        s_s9[b_s9_add + 1] = (do_add - b_s9_add) & 0xFF
+        s_s9 += b"\xe8"                                     # ADD d2, d0 (new_idx = cur_idx + delta)
+        s_s9 += b"\xa0\x00"                                 # CMP 0, d0
+        b_s9_ge0 = len(s_s9); s_s9 += b"\xc2\x00"           # BGE chk_hi
+        s_s9 += b"\x8c"                                     # MOV d3, d0 (wrap -1 -> count)
+        b_s9_wr = len(s_s9); s_s9 += b"\xca\x00"            # BRA write_state
+        chk_hi = len(s_s9)
+        s_s9[b_s9_ge0 + 1] = (chk_hi - b_s9_ge0) & 0xFF
+        s_s9 += b"\xac"                                     # CMP d3, d0 (d0 - count)
+        b_s9_wr2 = len(s_s9); s_s9 += b"\xc3\x00"           # BLE write_state (<= count)
+        s_s9 += b"\x00"                                     # CLR d0 (wrap count+1 -> 0 = OFF)
+        write_state = len(s_s9)
+        s_s9[b_s9_wr + 1] = (write_state - b_s9_wr) & 0xFF
+        s_s9[b_s9_wr2 + 1] = (write_state - b_s9_wr2) & 0xFF
+        # Store new state into (28, a0) preserving bit7..6 and setting bit5
+        s_s9 += b"\xf8\xe1\xc0\xf8\xe5\x20"                 # d1 = (d1 & 0xC0) | 0x20
+        s_s9 += b"\xa0\x00"                                 # CMP 0, d0 (new_idx == 0 -> OFF?)
+        b_s9_off = len(s_s9); s_s9 += b"\xc8\x00"           # BEQ store_off
+        # ON: d0 = slot = new_idx - 1; d1 |= 0x10 | slot
+        s_s9 += b"\x28\xff\xf8\xe5\x10\xf2\x11"             # ADD -1, d0; OR 0x10, d1; OR d0, d1
+        s_s9 += b"\xf8\x54\x1c"                             # MOVBU d1, (28, a0)
+        s_s9 += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
+        # Immediately redraw card for slot d0!
+        s_s9 += b"\x82"                                     # MOV d0, d2 (save slot)
+        s_s9 += b"\xfa\x21\xfc\x3f"                         # MOV (16380, a1), a0 (chunk2; a1=bank_ptr!)
+        s_s9 += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60" # a0 = &NAMES[slot]
+        s_s9 += b"\x88"                                     # MOV d2, d0 (slot)
+        s_s9 += _call32(va_step9 + len(s_s9), va_card_draw, 0x00, 0x00)
+        b_s9_ret3 = len(s_s9); s_s9 += b"\xca\x00"          # BRA s9_ret
+        store_off = len(s_s9)
+        s_s9[b_s9_off + 1] = (store_off - b_s9_off) & 0xFF
+        s_s9 += b"\xf8\x54\x1c"                             # MOVBU d1, (28, a0) (OFF!)
+        s_s9 += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
+        s_s9 += b"\x80\xff\xfa\xe0\xff\x00"                 # d0 = 0xFF (OFF)
+        s_s9 += _call32(va_step9 + len(s_s9), va_card_draw, 0x00, 0x00)
+        s9_ret = len(s_s9)
+        s_s9[b_s9_ret1 + 1] = (s9_ret - b_s9_ret1) & 0xFF
+        s_s9[b_s9_ret2 + 1] = (s9_ret - b_s9_ret2) & 0xFF
+        s_s9[b_s9_ret3 + 1] = (s9_ret - b_s9_ret3) & 0xFF
+        s_s9 += b"\xdf\xc0\x0c"                             # RET [d2, d3], 12
+        place_stub(va_step9, s_s9, 0xb0)
+
+        # (d3) va_s1_pass @ 0x607f1f30 (hooked at 0x600467f3 in central UI_IN publisher — 1 hit per event!)
+        #      - S1 (0x02000100) / S2 (0x02000101): if bit6==1, confirm LUT + clear card + 100% PASS-THROUGH!
+        #      - OK Down (0x02000004): if bit6==1, confirm LUT + clear card + set OK_SWALLOW_OFF=1 + 100% SWALLOW (JMP 0x60046854)!
+        #      - OK Up   (0x02010004): if OK_SWALLOW_OFF==1, clear OK_SWALLOW_OFF + 100% SWALLOW (JMP 0x60046854)!
+        s_s1 = bytearray()
+        s_s1 += b"\xfc\xcb\x00\x01\x00\x02"                 # CMP 0x02000100, d3 (S1 Down?)
+        b_s1_h1 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
+        s_s1 += b"\xfc\xcb\x01\x01\x00\x02"                 # CMP 0x02000101, d3 (S2 Down?)
+        b_s1_h2 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
+        s_s1 += b"\xfc\xcb\x04\x00\x00\x02"                 # CMP 0x02000004, d3 (OK Down?)
+        b_s1_h3 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
+        s_s1 += b"\xfc\xcb\x04\x00\x01\x02"                 # CMP 0x02010004, d3 (OK Up?)
+        s_s1 += b"\xc8\x0b"                                 # BEQ s1_enter (skip 6B+5B = 11B passthrough!)
+        s_s1 += bytes.fromhex("fca9caa862a2")               # Original MOVBU (0xa262a8ca), d1
+        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # Fast PASS-THROUGH for all other events!
+        s1_enter = len(s_s1)
+        for b_h in (b_s1_h1, b_s1_h2, b_s1_h3):
+            s_s1[b_h + 1] = (s1_enter - b_h) & 0xFF
+        # Save d0..d3, a0..a3 (36B frame; (0, SP) reserved for CALL ret!)
+        s_s1 += b"\xf8\xfe\xdc"
+        s_s1 += b"\x42\x04\x46\x08\x4a\x0c\x4e\x10"
+        s_s1 += b"\x43\x14\x47\x18\x4b\x1c\x4f\x20"
+        s_s1 += _call32(va_s1_pass + len(s_s1), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+        s_s1 += b"\xb0\x00"
+        b_s1_p1 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_restore_pass
+        # Check OK Up (0x02010004) first
+        s_s1 += b"\x5b\x10"                                 # MOV (16, SP), d3 (reload event code)
+        s_s1 += b"\xfc\xcb\x04\x00\x01\x02"                 # CMP 0x02010004, d3 (OK Up?)
+        b_not_okup = len(s_s1); s_s1 += b"\xc9\x00"         # BNE chk_active
+        s_s1 += bytes([0xf8, 0x40, OK_SWALLOW_OFF])
+        s_s1 += b"\xa0\x00"
+        b_s1_p2 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_restore_pass (normal OK Up)
+        s_s1 += b"\x00" + bytes([0xf8, 0x50, OK_SWALLOW_OFF])
+        b_s1_sw1 = len(s_s1); s_s1 += b"\xca\x00"           # BRA s1_restore_swallow
+        chk_active = len(s_s1)
+        s_s1[b_not_okup + 1] = (chk_active - b_not_okup) & 0xFF
+        s_s1 += b"\xf8\x40\x1c\xf8\xec\x40"                 # MOVBU (28, a0), d0; BTST 0x40, d0
+        b_s1_p3 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_restore_pass (overlay not active)
+        # Overlay active! Confirm LUT, clear bit6/5, clear card!
+        s_s1 += b"\xf8\xe0\x9f\xf8\x50\x1c"                 # clear bit6 & bit5
+        s_s1 += b"\x00" + bytes([0xf8, 0x50, DPAD_HELD_OFF])
+        s_s1 += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
+        s_s1 += _call32(va_s1_pass + len(s_s1), va_card_clear, 0x00, 0x00)
+        s_s1 += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
+        # If OK Down (0x02000004): set OK_SWALLOW_OFF=1 and SWALLOW (no SCP!); else PASS-THROUGH (S1/S2 AF!)
+        s_s1 += b"\x5b\x10"                                 # MOV (16, SP), d3
+        s_s1 += b"\xfc\xcb\x04\x00\x00\x02"                 # CMP 0x02000004, d3
+        b_s1_p4 = len(s_s1); s_s1 += b"\xc9\x00"            # BNE s1_restore_pass (S1/S2 -> PASS-THROUGH!)
+        s_s1 += b"\x80\x01" + bytes([0xf8, 0x50, OK_SWALLOW_OFF])
+        s1_restore_swallow = len(s_s1)
+        s_s1[b_s1_sw1 + 1] = (s1_restore_swallow - b_s1_sw1) & 0xFF
+        s_s1 += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"
+        s_s1 += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"
+        s_s1 += b"\xf8\xfe\x24"
+        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x60046854)  # 100% SWALLOW (return from uiin_post!)
+        s1_restore_pass = len(s_s1)
+        for b_p in (b_s1_p1, b_s1_p2, b_s1_p3, b_s1_p4):
+            check(0 < s1_restore_pass - b_p < 127, f"s1_pass branch overflow: {s1_restore_pass - b_p}")
+            s_s1[b_p + 1] = (s1_restore_pass - b_p) & 0xFF
+        s_s1 += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"
+        s_s1 += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"
+        s_s1 += b"\xf8\xfe\x24"
+        s_s1 += bytes.fromhex("fca9caa862a2")               # Original MOVBU (0xa262a8ca), d1
+        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # 100% PASS-THROUGH to stock AF!
+        place_stub(va_s1_pass, s_s1, 0xd0)
 
     # --- 5. Patch ONLY 1 ui_cave site (hold+D-pad L/R) + 4 sd_ind HUD sites ---
     def patch_site(va, old_hex, new_bytes, name):
@@ -466,8 +704,14 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         check(bytes(img[off:off + len(old_b)]) == old_b, f"Site {name} before-bytes mismatch @ 0x{va:08x}")
         img[off:off + len(new_bytes)] = new_bytes
 
-    # ui_cave: ONLY hold-key + D-pad Left/Right hook (100% stock short-press toggle & hold+dial untouched!)
+    # ui_cave: active-overlay key dispatcher (D-pad L/R, OK confirm, MENU/PLAY/mode pass-through)
     patch_site(0x613a03d6, "f8e19ff8541c", _jmp32(0x613a03d6, va_dpad) + b"\xcb", "ui_hold_dpad_lr")
+    if nova_card and va_card_draw is not None:
+        patch_site(0x613a03f5, "dd831846ff0000", _jmp32(0x613a03f5, va_toggle_key) + b"\xcb\xcb", "ui_toggle_key_dn")
+        patch_site(0x613a042d, "dd4b1846ff0000", _jmp32(0x613a042d, va_toggle_key_up) + b"\xcb\xcb", "ui_toggle_key_up_swallow")
+        patch_site(0x613a0470, "82dd071846ff0000", _jmp32(0x613a0470, va_step9) + b"\xcb\xcb\xcb", "ui_dial_step_9state")
+        patch_site(0x600467f3, "fca9caa862a2", _jmp32(0x600467f3, va_s1_pass) + b"\xcb", "uiin_s1_passthrough")
+        log("  [TOGGLE] LUMIX S9 Toggle Mode active: Short-press=Open/Confirm, Dial/L-R=9-state OFF..8, OK=Confirm, S1=Confirm+AF Pass-through")
 
     # sd_ind HUD: fid=17 + width=112px + live dynamic name from SD QLU40.BIN
     patch_site(0x61640752, "8f30", b"\x8f\x70", "sd_ind_width_tft")

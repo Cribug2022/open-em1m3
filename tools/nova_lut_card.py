@@ -101,7 +101,7 @@ def build_bitmap_assets():
 
     pill_bmp, pill_rb   = _render_1bit("LUT", f_pill, 32, 14, align="center", thresh=115)
     hdr_bmp, hdr_rb     = _render_1bit("实时胶片 LUT", f_zh_hdr, 128, 18, align="left", thresh=105)
-    ftr_bmp, ftr_rb     = _render_1bit("拨盘 / 方向键左右 切换  ·  松开生效", f_zh_ftr, 280, 16, align="center", thresh=100)
+    ftr_bmp, ftr_rb     = _render_1bit("拨盘 / 左右 切换  ·  半按快门 / OK 确认", f_zh_ftr, 312, 16, align="center", thresh=100)
     arr_l_bmp, arr_l_rb = _render_arrow("left", 12, 18)
     arr_r_bmp, arr_r_rb = _render_arrow("right", 12, 18)
 
@@ -132,7 +132,7 @@ def build_bitmap_assets():
     return {
         "pill":  (pill_bmp, 32, 14, pill_rb),
         "hdr":   (hdr_bmp, 128, 18, hdr_rb),
-        "ftr":   (ftr_bmp, 280, 16, ftr_rb),
+        "ftr":   (ftr_bmp, 312, 16, ftr_rb),
         "arr_l": (arr_l_bmp, 12, 18, arr_l_rb),
         "arr_r": (arr_r_bmp, 12, 18, arr_r_rb),
         "ascii": bytes(ascii_font),
@@ -169,13 +169,14 @@ def assemble_nova_lut_card(base_va):
         buf.extend(b)
         return va
 
-    # 1. Place bitmap assets first so their VAs are known constants
-    va_pill  = place_data(assets["pill"][0])
-    va_hdr   = place_data(assets["hdr"][0])
-    va_ftr   = place_data(assets["ftr"][0])
-    va_arr_l = place_data(assets["arr_l"][0])
-    va_arr_r = place_data(assets["arr_r"][0])
-    va_ascii = place_data(assets["ascii"])
+    # 1. Place bitmap assets + OFF string first so their VAs are known constants
+    va_pill    = place_data(assets["pill"][0])
+    va_hdr     = place_data(assets["hdr"][0])
+    va_ftr     = place_data(assets["ftr"][0])
+    va_arr_l   = place_data(assets["arr_l"][0])
+    va_arr_r   = place_data(assets["arr_r"][0])
+    va_ascii   = place_data(assets["ascii"])
+    va_off_str = place_data(b"OFF (Stock)\x00")
     align4()
 
     # =========================================================================
@@ -321,16 +322,29 @@ def assemble_nova_lut_card(base_va):
     emit_rect(CARD_W - 2, 2, 2, CARD_H - 4, COL_GLASS)
     # 2. Deep Charcoal Header Strip (y=2..30)
     emit_rect(2, 2, CARD_W - 4, 28, COL_HEADER)
-    # 3. Sleek 1px Translucent White Border (sides + bottom) & 2px NOVA Warm Amber Top Accent Bar!
-    emit_rect(2, 0, CARD_W - 4, 2, COL_AMBER)           # Top glowing NOVA amber bar!
+    # 3. Sleek 1px Translucent White Border (sides + bottom) & 2px Top Accent Bar (Yellow if ON, Gray if OFF!)
     emit_rect(2, CARD_H - 1, CARD_W - 4, 1, COL_BORDER) # Bottom border
     emit_rect(0, 2, 1, CARD_H - 4, COL_BORDER)          # Left border
     emit_rect(CARD_W - 1, 2, 1, CARD_H - 4, COL_BORDER) # Right border
     # 4. Subtle Slate Divider between header and main title
     emit_rect(12, 30, CARD_W - 24, 1, COL_SLATE)
-    # 5. Header Left: Warm Amber [ LUT ] Pill + Chinese '实时胶片 LUT'
+    # 5. Header Left: Top accent bar + [ LUT ] Pill (Yellow+Black if ON, Gray+White if OFF!) + '实时胶片 LUT'
+    s += b"\x58\x04\xa0\x08"                            # MOV (4, SP), d0 (slot); CMP 8, d0
+    b_is_off = len(s); s += b"\xc2\x00"                 # BGE is_off_chrome (slot >= 8 -> OFF!)
+    emit_rect(2, 0, CARD_W - 4, 2, COL_AMBER)
     emit_rect(14, 7, 36, 16, COL_AMBER)
     emit_bmp(16, 8, va_pill, assets["pill"][3], assets["pill"][2], COL_BLACK)
+    b_ch_dn = len(s); s += b"\xca\x00"                  # BRA chrome_done
+    is_off_chrome = len(s)
+    s[b_is_off + 1] = (is_off_chrome - b_is_off) & 0xFF
+    emit_rect(2, 0, CARD_W - 4, 2, COL_GRAY)
+    emit_rect(14, 7, 36, 16, COL_GRAY)
+    emit_bmp(16, 8, va_pill, assets["pill"][3], assets["pill"][2], COL_WHITE)
+    # Override name_ptr with "OFF (Stock)" when OFF!
+    s += b"\xfc\xdc" + struct.pack("<I", va_off_str)    # MOV va_off_str, a0
+    s += b"\x43\x08"                                    # MOV a0, (8, SP)
+    chrome_done = len(s)
+    s[b_ch_dn + 1] = (chrome_done - b_ch_dn) & 0xFF
     emit_bmp(58, 7, va_hdr, assets["hdr"][3], assets["hdr"][2], COL_SILVER)
 
     # 6. Header Right: 8 Slot Indicator Pills (x = 266 + i*18, y = 12)
@@ -372,8 +386,8 @@ def assemble_nova_lut_card(base_va):
     emit_bmp(22, 44, va_arr_l, assets["arr_l"][3], assets["arr_l"][2], COL_AMBER)
     emit_bmp(386, 44, va_arr_r, assets["arr_r"][3], assets["arr_r"][2], COL_AMBER)
 
-    # 8. Footer Chinese Hint ('拨盘 / 方向键左右 切换 · 松开生效' @ x=70, y=74)
-    emit_bmp(70, 74, va_ftr, assets["ftr"][3], assets["ftr"][2], COL_SILVER)
+    # 8. Footer Chinese Hint ('拨盘 / 左右 切换 · 半按快门 / OK 确认' @ x=54, y=74)
+    emit_bmp(54, 74, va_ftr, assets["ftr"][3], assets["ftr"][2], COL_SILVER)
 
     # 9. Dynamic Centered Full Mixed-Case LUT Name from SD card (y=41, 12x22 bold white!)
     #    If name_ptr[5] == '|', skip past '|' to display full name!
