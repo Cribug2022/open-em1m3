@@ -272,13 +272,17 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     if nova_card:
         sys.path.insert(0, str(ROOT / "tools"))
         import nova_lut_card
-        card_va = 0x607f2000
+        # Place NOVA OSD1 LUT Switcher Card inside REAL-HARDWARE-PROVEN Bank 1 (0x60247500..0x60248f00),
+        # loaded cleanly by loader_bank1 (0x60046584 -> 0x60249000)! Never put code past Bank 3 0x607f2000!
+        card_va = 0x60247500
         card_payload, va_card_draw, va_card_clear = nova_lut_card.assemble_nova_lut_card(card_va)
         c_off = card_va - BASE
+        check(card_va + len(card_payload) <= 0x60249000,
+              f"NOVA card payload ({len(card_payload)}B) exceeds Bank 1 0x60249000 limit")
         check(all(b == 0xFF for b in img[c_off:c_off + len(card_payload)]),
-              f"PRE_BLOB_A cave 0x{card_va:08x}..0x{card_va+len(card_payload):08x} not free 0xFF")
+              f"Bank 1 cave 0x{card_va:08x}..0x{card_va+len(card_payload):08x} not free 0xFF")
         img[c_off:c_off + len(card_payload)] = card_payload
-        log(f"  [NOVA-CARD] OSD1 LUT Switcher Card @ 0x{card_va:08x} ({len(card_payload)}B, draw=0x{va_card_draw:08x}, clear=0x{va_card_clear:08x})")
+        log(f"  [NOVA-CARD] OSD1 LUT Switcher Card @ Bank1 0x{card_va:08x} ({len(card_payload)}B, draw=0x{va_card_draw:08x}, clear=0x{va_card_clear:08x})")
 
     va_dpad = 0x607f1b00
     s_dp = bytearray()
@@ -495,8 +499,8 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     #     - va_step9         @ 0x607f1e80 (Bank 3 < 0x607f2000; hooked at 0x613a0470 dial_step 9-state)
     #     - va_s1_pass       @ 0x60247380 (Bank 1 < 0x602474c0! ALWAYS loaded at early boot; hooked at 0x600467f3!)
     va_toggle_key = 0x607f1db0
-    va_toggle_key_up = 0x607f1e60
-    va_step9 = 0x607f1e80
+    va_toggle_key_up = 0x607f1e70
+    va_step9 = 0x607f1e90
     va_s1_pass = 0x60247380
     if nova_card and va_card_draw is not None:
         # (d1) va_toggle_key @ 0x607f1db0
@@ -531,12 +535,12 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         # Immediate OSD1 card draw so card appears with 0ms latency!
         s_tk += b"\xf8\xec\x10"                             # BTST 0x10, d0 (LUT ON?)
         b_tk_off = len(s_tk); s_tk += b"\xc8\x00"           # BEQ tk_draw_off
-        # LUT ON -> d0 = slot (0..7), a0 = &NAMES[slot]
+        # LUT ON -> d0 = slot (0..7), a0 = &NAMES[slot] (preserve callee-saved d2 using a1!)
         s_tk += b"\xf8\xe0\x0f"                             # d0 = slot 0..7
-        s_tk += b"\x82"                                     # MOV d0, d2 (save slot)
+        s_tk += b"\xf1\xe1"                                 # MOV d0, a1 (save slot without clobbering d2!)
         s_tk += b"\xf8\x20\x08\xfa\x20\xfc\x3f"             # a0 = bank_ptr -> chunk2
         s_tk += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60" # a0 = &NAMES[slot]
-        s_tk += b"\x88"                                     # MOV d2, d0 (slot)
+        s_tk += b"\xf1\xd4"                                 # MOV a1, d0 (restore slot)
         s_tk += _call32(va_toggle_key + len(s_tk), va_card_draw, 0x00, 0x00)
         s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
         tk_draw_off = len(s_tk)
@@ -555,7 +559,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_tk += _call32(va_toggle_key + len(s_tk), va_card_clear, 0x00, 0x00)
         s_tk += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
         s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
-        place_stub(va_toggle_key, s_tk, 0xb0)
+        place_stub(va_toggle_key, s_tk, 0xc0)
 
         # (d1b) va_toggle_key_up @ 0x607f1e50 (clear LUT_KEY_HELD_OFF & swallow key-up!)
         s_tku = bytearray()
@@ -717,10 +721,10 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         patch_site(0x613a042d, "dd4b1846ff0000", _jmp32(0x613a042d, va_toggle_key_up) + b"\xcb\xcb", "ui_toggle_key_up_swallow")
         patch_site(0x613a0470, "82dd071846ff0000", _jmp32(0x613a0470, va_step9) + b"\xcb\xcb\xcb", "ui_dial_step_9state")
         patch_site(0x600467f3, "fca9caa862a2", _jmp32(0x600467f3, va_s1_pass) + b"\xcb", "uiin_s1_passthrough")
-        # Extend real-hardware Bank 3 NAND loader bound (0x60046594) from 0x607f2000 -> 0x607f4000
-        # so nova_lut_card (0x607f2000..0x607f38cc) is loaded into DRAM on real E-M1 Mark III!
-        patch_site(0x60046594, "fccc00207f60", bytes.fromhex("fccc00407f60"), "loader_bank3_extend")
-        log("  [TOGGLE] LUMIX S9 Toggle Mode active (Bank1-safe @ 0x60247380, Bank3 loader -> 0x607f4000)")
+        # Extend real-hardware-proven loader_bank1 (0x60046584) from 0x602474c0 -> 0x60249000
+        # so nova_lut_card (0x60247500..0x60248dc8) is loaded into permanent DRAM at boot!
+        patch_site(0x60046584, "fcccc0742460", bytes.fromhex("fccc00902460"), "loader_bank1_nova_card")
+        log("  [TOGGLE] LUMIX S9 Toggle Mode active (100% Bank1-loaded: s1_pass @ 0x60247380, card @ 0x60247500, loader_bank1 -> 0x60249000)")
 
     # sd_ind HUD: fid=17 + width=112px + live dynamic name from SD QLU40.BIN
     patch_site(0x61640752, "8f30", b"\x8f\x70", "sd_ind_width_tft")

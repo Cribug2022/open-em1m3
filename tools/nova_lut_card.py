@@ -473,7 +473,12 @@ def assemble_nova_lut_card(base_va):
     s += b"\x00\xf1\xe3"                        # CLR d0; MOV d0, a3 (a3 = 0)
     s += b"\xfc\xd8\x00\x00\xe5\xaf"            # CMP 0xafe50000, a2? Wait: fc da! Let's use d0!
     s = bytearray()
-    s += b"\xfc\xa2\x44\x00\x00\x9c"            # MOV (0x9c000044), a2
+    s += b"\xfc\xa2\x44\x00\x00\x9c"            # MOV (0x9c000044), a2 (DMA12 = OSD1 base)
+    # Real-hardware safety guard: a2 MUST be valid uncached DRAM (0xa0000000..0xbfffffff)!
+    s += b"\xf1\xd8"                            # MOV a2, d0
+    s += b"\xfc\xe0\x00\x00\x00\xe0"            # AND 0xE0000000, d0
+    s += b"\xfc\xc8\x00\x00\x00\xa0"            # CMP 0xA0000000, d0
+    b_bad0 = len(s); s += b"\xc9\x00"           # BNE geom_bad
     s += b"\xfc\xa6\x5c\x00\x00\x9c"            # MOV (0x9c00005c), d2
     s += b"\xf8\xc2\x06"                        # ASL 6, d2 (stride)
     s += b"\xfa\xca\x80\x02"                    # CMP 640, d2
@@ -517,6 +522,7 @@ def assemble_nova_lut_card(base_va):
     s[b_no_a3 + 1] = (no_a3 - b_no_a3) & 0xFF
     s += b"\xdf\x00\x00"                        # RET [], 0
     geom_bad = len(s)
+    s[b_bad0 + 1] = (geom_bad - b_bad0) & 0xFF
     s[b_bad + 1] = (geom_bad - b_bad) & 0xFF
     s += b"\x00\xf1\xe2\xf1\xe3"                # a2 = 0, a3 = 0
     s += b"\xdf\x00\x00"                        # RET [], 0
