@@ -294,17 +294,35 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     b_lup = len(s_dp); s_dp += b"\xc8\x00"                  # BEQ is_lr_up
     s_dp += b"\xfc\xcb\x17\x00\x00\x01"                     # CMP 0x01000017, d3 (Right Up?)
     b_rup = len(s_dp); s_dp += b"\xc8\x00"                  # BEQ is_lr_up
-    # Other key (MENU / PLAY / Mode Dial / etc.) -> clear debounce/latches, clear bit6/5, clear card, pass through!
-    s_dp += b"\x00"                                         # CLR d0
-    s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])              # MOVBU d0, (124, a0)
     if nova_card and va_card_clear is not None:
+        # Strict exit-key whitelist: ONLY real exit keys (MENU, PLAY, Mode Dial) close the overlay!
+        # Non-key system/timer/AE/eye-sensor events pass through WITHOUT clearing bit6!
+        s_dp += b"\xfc\xcb\x1e\x00\x00\x01"                 # CMP 0x0100001E, d3 (MENU Down?)
+        b_ex1 = len(s_dp); s_dp += b"\xc8\x00"              # BEQ do_exit_clear
+        s_dp += b"\xfc\xcb\x22\x00\x00\x01"                 # CMP 0x01000022, d3 (PLAY Down?)
+        b_ex2 = len(s_dp); s_dp += b"\xc8\x00"              # BEQ do_exit_clear
+        s_dp += b"\xfc\xcb\x06\x00\x00\x01"                 # CMP 0x01000006, d3 (Mode Dial?)
+        b_ex3 = len(s_dp); s_dp += b"\xc8\x00"              # BEQ do_exit_clear
+        # Non-exit event -> keep bit6=1 and pass through to stock!
+        s_dp += _jmp32(va_dpad + len(s_dp), 0x613a03dc)
+        do_exit_clear = len(s_dp)
+        for b_ex in (b_ex1, b_ex2, b_ex3):
+            s_dp[b_ex + 1] = (do_exit_clear - b_ex) & 0xFF
+        s_dp += b"\x00"                                     # CLR d0
+        s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])
         s_dp += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
-    s_dp += b"\xf8\xe1\x9f"                                 # AND -97, d1 (clear bit6 & bit5)
-    s_dp += b"\xf8\x54\x1c"                                 # MOVBU d1, (28, a0)
-    if nova_card and va_card_clear is not None:
+        s_dp += b"\xf8\xe1\x9f"                             # AND -97, d1 (clear bit6 & bit5)
+        s_dp += b"\xf8\x54\x1c"                             # MOVBU d1, (28, a0)
         s_dp += _call32(va_dpad + len(s_dp), va_card_clear, 0x00, 0x00)
-        s_dp += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1 (HUD redraw)
-    s_dp += _jmp32(va_dpad + len(s_dp), 0x613a03dc)         # PASS THROUGH to stock!
+        s_dp += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
+        s_dp += _jmp32(va_dpad + len(s_dp), 0x613a03dc)     # PASS THROUGH to stock!
+    else:
+        # Hold mode: any other key clears debounce & bit6/5 and passes through
+        s_dp += b"\x00"
+        s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])
+        s_dp += b"\xf8\xe1\x9f"
+        s_dp += b"\xf8\x54\x1c"
+        s_dp += _jmp32(va_dpad + len(s_dp), 0x613a03dc)
     is_lr_up = len(s_dp)
     s_dp += b"\x00"                                         # CLR d0
     s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])              # MOVBU d0, (124, a0)
@@ -636,12 +654,15 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
 
         # (d3) va_s1_pass @ 0x60247380 (INSIDE Bank 1 < 0x602474c0! Loaded at early boot!)
         #      Hooked at 0x600467f3 in central UI_IN publisher (1 hit per event).
+        #      Handles atomically:
+        #        - S1 (0x02000100) / S2 (0x02000101): confirm + clear card + 100% PASS-THROUGH to AF!
+        #        - MENU (0x02000089) / PLAY (0x02000087) / Mode Dial (0x020219xx): clear bit6 + clear card + PASS-THROUGH!
+        #        - OK Down (0x02000004) / OK Up (0x02010004): confirm + clear card + 100% SWALLOW (no SCP!).
         #      CRITICAL REAL-HARDWARE BOOT GUARD:
         #        First execute original `MOVBU (0xa262a8ca), d1; CMP 0x77, d1; BNE 0x60046854`
-        #        entirely inside Bank 1! During early boot (0xa262a8ca != 0x77), Bank 3/4 are NOT
-        #        loaded into DRAM yet; this guard returns immediately without touching 0x6080xxxx/0x607fxxxx!
-        check(all(b == 0xFF for b in img[va_s1_pass - BASE:va_s1_pass - BASE + 0x100]),
-              f"Bank 1 cave 0x{va_s1_pass:08x}..0x{va_s1_pass+0x100:08x} not free 0xFF")
+        #        entirely inside Bank 1! During early boot (0xa262a8ca != 0x77), returns immediately!
+        check(all(b == 0xFF for b in img[va_s1_pass - BASE:va_s1_pass - BASE + 0x140]),
+              f"Bank 1 cave 0x{va_s1_pass:08x}..0x{va_s1_pass+0x140:08x} not free 0xFF")
         s_s1 = bytearray()
         s_s1 += bytes.fromhex("fca9caa862a2")               # Original MOVBU (0xa262a8ca), d1
         s_s1 += b"\xa5\x77"                                 # CMP 0x77, d1 (full UI booted?)
@@ -651,13 +672,23 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         b_s1_h1 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
         s_s1 += b"\xfc\xcb\x01\x01\x00\x02"                 # CMP 0x02000101, d3 (S2 Down?)
         b_s1_h2 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
-        s_s1 += b"\xfc\xcb\x04\x00\x00\x02"                 # CMP 0x02000004, d3 (OK Down?)
+        s_s1 += b"\xfc\xcb\x89\x00\x00\x02"                 # CMP 0x02000089, d3 (MENU Down?)
         b_s1_h3 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
+        s_s1 += b"\xfc\xcb\x87\x00\x00\x02"                 # CMP 0x02000087, d3 (PLAY Down?)
+        b_s1_h4 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
+        s_s1 += b"\xfc\xcb\x04\x00\x00\x02"                 # CMP 0x02000004, d3 (OK Down?)
+        b_s1_h5 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
         s_s1 += b"\xfc\xcb\x04\x00\x01\x02"                 # CMP 0x02010004, d3 (OK Up?)
-        s_s1 += b"\xc8\x07"                                 # BEQ s1_enter (skip 5B JMP; d1 is already 0x77!)
+        b_s1_h6 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
+        # Mode Dial (0x020219xx): test (d3 & 0xFFFFFF00) == 0x02021900 (using d0, restored below!)
+        s_s1 += b"\x8c\xfc\xe0\x00\xff\xff\xff\xfc\xc8\x00\x19\x02\x02"
+        s_s1 += b"\xc8\x08"                                 # BEQ s1_enter (skip 1B+5B? restore d0=d3 first!)
+        s_s1 += b"\x8c"                                     # MOV d3, d0 (restore d0 = event code!)
         s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # Fast PASS-THROUGH for all other events!
         s1_enter = len(s_s1)
-        for b_h in (b_s1_h1, b_s1_h2, b_s1_h3):
+        s_s1 += b"\x8c"                                     # MOV d3, d0 (ensure d0 = event code before save!)
+        for b_h in (b_s1_h1, b_s1_h2, b_s1_h3, b_s1_h4, b_s1_h5, b_s1_h6):
+            check(0 < s1_enter - b_h < 127, f"s1_enter branch overflow: {s1_enter - b_h}")
             s_s1[b_h + 1] = (s1_enter - b_h) & 0xFF
         # Save d0..d3, a0..a3 (36B frame; (0, SP) reserved for CALL ret!)
         s_s1 += b"\xf8\xfe\xdc"
@@ -685,10 +716,10 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_s1 += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
         s_s1 += _call32(va_s1_pass + len(s_s1), va_card_clear, 0x00, 0x00)
         s_s1 += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
-        # If OK Down (0x02000004): set OK_SWALLOW_OFF=1 and SWALLOW (no SCP!); else PASS-THROUGH (S1/S2 AF!)
+        # If OK Down (0x02000004): set OK_SWALLOW_OFF=1 and SWALLOW (no SCP!); else PASS-THROUGH (S1/S2/MENU/PLAY/Mode!)
         s_s1 += b"\x5b\x10"                                 # MOV (16, SP), d3
         s_s1 += b"\xfc\xcb\x04\x00\x00\x02"                 # CMP 0x02000004, d3
-        b_s1_p4 = len(s_s1); s_s1 += b"\xc9\x00"            # BNE s1_restore_pass (S1/S2 -> PASS-THROUGH!)
+        b_s1_p4 = len(s_s1); s_s1 += b"\xc9\x00"            # BNE s1_restore_pass
         s_s1 += b"\x80\x01" + bytes([0xf8, 0x50, OK_SWALLOW_OFF])
         s1_restore_swallow = len(s_s1)
         s_s1[b_s1_sw1 + 1] = (s1_restore_swallow - b_s1_sw1) & 0xFF
@@ -704,7 +735,58 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_s1 += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"
         s_s1 += b"\xf8\xfe\x24"
         s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # 100% PASS-THROUGH (d1 already 0x77!)
-        place_stub(va_s1_pass, s_s1, 0x100)
+        place_stub(va_s1_pass, s_s1, 0x140)
+
+        # (d4) va_osd1_flip @ 0x60248e00 (INSIDE Bank 1 < 0x60249000! Hooked at 0x601a9a24 OSD1 DMA12 commit!)
+        #      Every time stock Live View redraws & flips OSD1 (60fps metering/histogram/AF updates!),
+        #      if lut_overlay_active (bit6) == 1, re-composite our LUT Switcher Card right before
+        #      `MOV 0x9c000044, a0; MOV d0, (a0)` so Live View can NEVER erase or flicker the card!
+        va_osd1_flip = 0x60248e00
+        check(all(b == 0xFF for b in img[va_osd1_flip - BASE:va_osd1_flip - BASE + 0x100]),
+              f"Bank 1 cave 0x{va_osd1_flip:08x}..0x{va_osd1_flip+0x100:08x} not free 0xFF")
+        s_of = bytearray()
+        # Save d0..d3, a0..a3 (36B frame; (0, SP) reserved for CALL ret!)
+        s_of += b"\xf8\xfe\xdc"
+        s_of += b"\x42\x04\x46\x08\x4a\x0c\x4e\x10"
+        s_of += b"\x43\x14\x47\x18\x4b\x1c\x4f\x20"
+        # Early-boot safety guard: only run after full UI boot (0xa262a8ca == 0x77)!
+        s_of += bytes.fromhex("fca9caa862a2")               # MOVBU (0xa262a8ca), d1
+        s_of += b"\xa5\x77"                                 # CMP 0x77, d1
+        b_of_d1 = len(s_of); s_of += b"\xc9\x00"            # BNE of_done
+        s_of += _call32(va_osd1_flip + len(s_of), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+        s_of += b"\xb0\x00"                                 # CMP 0, a0
+        b_of_d2 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done
+        s_of += b"\xf8\x40\x1c"                             # MOVBU (28, a0), d0
+        s_of += b"\xf8\xec\x40"                             # BTST 0x40, d0 (lut_overlay_active?)
+        b_of_d3 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done
+        # Overlay active! Draw current LUT state (ON slot 0..7 or OFF 0xFF) onto OSD1!
+        s_of += b"\xf8\xec\x10"                             # BTST 0x10, d0 (LUT ON?)
+        b_of_off = len(s_of); s_of += b"\xc8\x00"           # BEQ of_draw_off
+        s_of += b"\xf8\xe0\x0f\xf1\xe1"                     # d0 = slot 0..7; a1 = slot
+        s_of += b"\xf8\x20\x08"                             # a0 = bank_ptr
+        s_of += b"\xb0\x00"                                 # CMP 0, a0 (safety guard)
+        b_of_d4 = len(s_of); s_of += b"\xc8\x00"
+        s_of += b"\xfa\x20\xfc\x3f"                         # a0 = chunk2
+        s_of += b"\xb0\x00"                                 # CMP 0, a0 (safety guard)
+        b_of_d5 = len(s_of); s_of += b"\xc8\x00"
+        s_of += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60" # a0 = &NAMES[slot]
+        s_of += b"\xf1\xd4"                                 # d0 = slot
+        s_of += _call32(va_osd1_flip + len(s_of), va_card_draw, 0x00, 0x00)
+        b_of_d6 = len(s_of); s_of += b"\xca\x00"            # BRA of_done
+        of_draw_off = len(s_of)
+        s_of[b_of_off + 1] = (of_draw_off - b_of_off) & 0xFF
+        s_of += b"\x80\xff\xfa\xe0\xff\x00"                 # d0 = 0xFF (OFF)
+        s_of += _call32(va_osd1_flip + len(s_of), va_card_draw, 0x00, 0x00)
+        of_done = len(s_of)
+        for b_d in (b_of_d1, b_of_d2, b_of_d3, b_of_d4, b_of_d5, b_of_d6):
+            check(0 < of_done - b_d < 127, f"osd1_flip branch overflow: {of_done - b_d}")
+            s_of[b_d + 1] = (of_done - b_d) & 0xFF
+        s_of += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"
+        s_of += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"
+        s_of += b"\xf8\xfe\x24"
+        s_of += bytes.fromhex("fcdc4400009c")               # Original MOV 0x9c000044, a0
+        s_of += _jmp32(va_osd1_flip + len(s_of), 0x601a9a2a)
+        place_stub(va_osd1_flip, s_of, 0x100)
 
     # --- 5. Patch ONLY 1 ui_cave site (hold+D-pad L/R) + 4 sd_ind HUD sites ---
     def patch_site(va, old_hex, new_bytes, name):
@@ -721,6 +803,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         patch_site(0x613a042d, "dd4b1846ff0000", _jmp32(0x613a042d, va_toggle_key_up) + b"\xcb\xcb", "ui_toggle_key_up_swallow")
         patch_site(0x613a0470, "82dd071846ff0000", _jmp32(0x613a0470, va_step9) + b"\xcb\xcb\xcb", "ui_dial_step_9state")
         patch_site(0x600467f3, "fca9caa862a2", _jmp32(0x600467f3, va_s1_pass) + b"\xcb", "uiin_s1_passthrough")
+        patch_site(0x601a9a24, "fcdc4400009c", _jmp32(0x601a9a24, va_osd1_flip) + b"\xcb", "osd1_flip_compositor")
         # Extend real-hardware-proven loader_bank1 (0x60046584) from 0x602474c0 -> 0x60249000
         # so nova_lut_card (0x60247500..0x60248dc8) is loaded into permanent DRAM at boot!
         patch_site(0x60046584, "fcccc0742460", bytes.fromhex("fccc00902460"), "loader_bank1_nova_card")
