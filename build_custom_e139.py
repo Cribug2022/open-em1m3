@@ -297,27 +297,10 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     s_dp += b"\xfc\xcb\x17\x00\x00\x01"                     # CMP 0x01000017, d3 (Right Up?)
     b_rup = len(s_dp); s_dp += b"\xc8\x00"                  # BEQ is_lr_up
     if nova_card and va_card_clear is not None:
-        # Strict exit-key whitelist: ONLY real exit keys (MENU, PLAY, Mode Dial) close the overlay!
-        # Non-key system/timer/AE/eye-sensor events pass through WITHOUT clearing bit6!
-        s_dp += b"\xfc\xcb\x1e\x00\x00\x01"                 # CMP 0x0100001E, d3 (MENU Down?)
-        b_ex1 = len(s_dp); s_dp += b"\xc8\x00"              # BEQ do_exit_clear
-        s_dp += b"\xfc\xcb\x22\x00\x00\x01"                 # CMP 0x01000022, d3 (PLAY Down?)
-        b_ex2 = len(s_dp); s_dp += b"\xc8\x00"              # BEQ do_exit_clear
-        s_dp += b"\xfc\xcb\x06\x00\x00\x01"                 # CMP 0x01000006, d3 (Mode Dial?)
-        b_ex3 = len(s_dp); s_dp += b"\xc8\x00"              # BEQ do_exit_clear
-        # Non-exit event -> keep bit6=1 and pass through to stock!
+        # In Toggle Mode, NEVER clear bit6 in va_dpad!
+        # Real hardware sends idle/key-list events (e.g. 0x01000006) through ui_cave right after key release;
+        # ALL real exit keys (S1, S2, OK, MENU, PLAY, Mode Dial) are handled atomically in va_s1_pass @ 0x600467f3!
         s_dp += _jmp32(va_dpad + len(s_dp), 0x613a03dc)
-        do_exit_clear = len(s_dp)
-        for b_ex in (b_ex1, b_ex2, b_ex3):
-            s_dp[b_ex + 1] = (do_exit_clear - b_ex) & 0xFF
-        s_dp += b"\x00"                                     # CLR d0
-        s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])
-        s_dp += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
-        s_dp += b"\xf8\xe1\x9f"                             # AND -97, d1 (clear bit6 & bit5)
-        s_dp += b"\xf8\x54\x1c"                             # MOVBU d1, (28, a0)
-        s_dp += _call32(va_dpad + len(s_dp), va_card_clear, 0x00, 0x00)
-        s_dp += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
-        s_dp += _jmp32(va_dpad + len(s_dp), 0x613a03dc)     # PASS THROUGH to stock!
     else:
         # Hold mode: any other key clears debounce & bit6/5 and passes through
         s_dp += b"\x00"
