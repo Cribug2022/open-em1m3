@@ -453,36 +453,20 @@ def assemble_nova_lut_card(base_va):
 
     # =========================================================================
     # Helper 4: get_osd1_geom() -> returns a2 = card_origin_buf1, a3 = card_origin_buf2 (or 0), d2 = stride
-    # Reads VSC DMA12 (0x9c000044), DMA18 (0x9c00005c), AREA10 (0x9c0000c8).
+    # Reads ONLY static uncached DRAM (0xa26d3cf4 = stock OSD1 active buffer pointer,
+    # 0xa26d3ce4 = EVF active flag). ZERO VSC MMIO (0x9c00xxxx) reads — 100% real-hardware safe!
     # =========================================================================
     va_geom = base_va + len(buf)
     s = bytearray()
-    # Read buf1 = *(u32*)0x9c000044 into a2
-    s += b"\xfc\xa2\x44\x00\x00\x9c"            # MOV (0x9c000044), a2
-    # Check buf1 >= 0xa0000000 (valid uncached RAM), else return a2 = 0
-    s += b"\x9e\xf8\xc4\x1c\xa0\x0a"            # MOV a2, d0? Wait: f1 d8 = MOV a2, d0!
-    # Let's use exact f1 d8!
-    s = bytearray()
-    s += b"\xfc\xa2\x44\x00\x00\x9c"            # MOV (0x9c000044), a2 (DMA12 = OSD1 base)
-    s += b"\xfc\xa6\x5c\x00\x00\x9c"            # MOV (0x9c00005c), d2 (DMA18 = stride/64)
-    s += b"\xf8\xc2\x06"                        # ASL 6, d2 (stride = DMA18 * 64)
-    # Check d2 >= 640 (if 0, skip)
-    s += b"\xfa\xca\x80\x02"                    # CMP 640, d2
-    b_bad = len(s); s += b"\xc0\x00"            # BLT geom_bad
-    # Compute sibling buffer a3: if a2 == 0xafe50000 -> 0xafca0000; elif a2 == 0xafca0000 -> 0xafe50000; else 0
-    s += b"\x00\xf1\xe3"                        # CLR d0; MOV d0, a3 (a3 = 0)
-    s += b"\xfc\xd8\x00\x00\xe5\xaf"            # CMP 0xafe50000, a2? Wait: fc da! Let's use d0!
-    s = bytearray()
-    s += b"\xfc\xa2\x44\x00\x00\x9c"            # MOV (0x9c000044), a2 (DMA12 = OSD1 base)
-    # Real-hardware safety guard: a2 MUST be valid uncached DRAM (0xa0000000..0xbfffffff)!
+    s += b"\xfc\xa2\xf4\x3c\x6d\xa2"            # MOV (0xa26d3cf4), a2 (stock OSD1 front buf VA!)
+    # Safety guard: a2 MUST be valid uncached DRAM (0xa0000000..0xbfffffff)!
     s += b"\xf1\xd8"                            # MOV a2, d0
     s += b"\xfc\xe0\x00\x00\x00\xe0"            # AND 0xE0000000, d0
     s += b"\xfc\xc8\x00\x00\x00\xa0"            # CMP 0xA0000000, d0
     b_bad0 = len(s); s += b"\xc9\x00"           # BNE geom_bad
-    s += b"\xfc\xa6\x5c\x00\x00\x9c"            # MOV (0x9c00005c), d2
-    s += b"\xf8\xc2\x06"                        # ASL 6, d2 (stride)
-    s += b"\xfa\xca\x80\x02"                    # CMP 640, d2
-    b_bad = len(s); s += b"\xc0\x00"            # BLT geom_bad
+    # Stride is always 1152 (0x0480 = 18*64) on both TFT (720x480) and EVF (1024x768)
+    s += b"\x2e\x80\x04"                        # MOV 1152, d2
+    # Compute sibling buffer a3: 0xafe50000 <-> 0xafca0000
     s += b"\xf1\xd8"                            # MOV a2, d0
     s += b"\xfc\xc8\x00\x00\xe5\xaf"            # CMP 0xafe50000, d0
     b_is_e5 = len(s); s += b"\xc8\x00"          # BEQ is_e5
@@ -500,30 +484,21 @@ def assemble_nova_lut_card(base_va):
     got_a3 = len(s)
     s[b_got_a3 + 1] = (got_a3 - b_got_a3) & 0xFF
     s[b_got_a3_2 + 1] = (got_a3 - b_got_a3_2) & 0xFF
-    # Compute card_off = CARD_Y * stride + ((screen_w - CARD_W) >> 1)
-    # Read screen_w = (*(u32*)0x9c0000c8) & 0xFFFF (VSC MMIO requires 32-bit reads!)
-    s += b"\xfc\xa4\xc8\x00\x00\x9c"            # MOV (0x9c0000c8), d0
-    s += b"\xfa\xe0\xff\xff"                    # AND 0xFFFF, d0
-    s += b"\xfa\xc8\xa4\x01"                    # CMP 420, d0
-    b_w_ok = len(s); s += b"\xc2\x00"           # BGE w_ok
-    s += b"\x2c\xd0\x02"                        # MOV 720, d0 (fallback)
-    w_ok = len(s)
-    s[b_w_ok + 1] = (w_ok - b_w_ok) & 0xFF
-    s += b"\xfa\xc0\x5c\xfe"                    # ADD -420, d0 (screen_w - 420)
-    s += b"\xf8\xc4\x01"                        # LSR 1, d0 (card_x)
+    # Card X = 150 (logical OSD1 coordinate space is 720x480 on BOTH LCD and EVF; VSC scales EVF!)
+    s += b"\x2c\x96\x00"                        # MOV 150, d0 (center: (720-420)/2)
     s += b"\x2d" + struct.pack("<H", CARD_Y)    # MOV CARD_Y, d1
-    s += b"\xf2\x49"                            # MUL d2, d1 (src=2, dst=1 -> 0x49: CARD_Y * stride)
-    s += b"\xe4"                                # ADD d1, d0 (card_off = CARD_Y*stride + card_x)
-    s += b"\xf1\x62"                            # ADD d0, a2 (src=0, dst=2 -> 0x62)
+    s += b"\xf2\x49"                            # MUL d2, d1 (CARD_Y * 1152)
+    s += b"\xe4"                                # ADD d1, d0 (card_off = CARD_Y*1152 + card_x)
+    s += b"\xf1\x62"                            # ADD d0, a2
     s += b"\xbf\x00"                            # CMP 0, a3
     b_no_a3 = len(s); s += b"\xc8\x00"          # BEQ no_a3
-    s += b"\xf1\x63"                            # ADD d0, a3 (src=0, dst=3 -> 0x63)
+    s += b"\xf1\x63"                            # ADD d0, a3
     no_a3 = len(s)
     s[b_no_a3 + 1] = (no_a3 - b_no_a3) & 0xFF
     s += b"\xdf\x00\x00"                        # RET [], 0
     geom_bad = len(s)
+    assert 0 < geom_bad - b_bad0 < 127, f"geom_bad branch overflow: {geom_bad - b_bad0}"
     s[b_bad0 + 1] = (geom_bad - b_bad0) & 0xFF
-    s[b_bad + 1] = (geom_bad - b_bad) & 0xFF
     s += b"\x00\xf1\xe2\xf1\xe3"                # a2 = 0, a3 = 0
     s += b"\xdf\x00\x00"                        # RET [], 0
     buf.extend(s)
