@@ -490,14 +490,14 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         place_stub(va_hrst, s_hr, 0x20)
 
     # (d) LUMIX S9-style Toggle Mode stubs (only when nova_card=True):
-    #     - va_toggle_key    @ 0x607f1db0 (hooked at 0x613a03f5 LUT Key Down; lazy-loads QSC4 + edge-latched!)
-    #     - va_toggle_key_up @ 0x607f1e60 (hooked at 0x613a042d LUT Key Up; clears LUT_KEY_HELD_OFF & swallows!)
-    #     - va_step9         @ 0x607f1e80 (hooked at 0x613a0470 dial_step: 9-state OFF <-> 1..8 cycle!)
-    #     - va_s1_pass       @ 0x607f1f40 (hooked at 0x600467f3 UI_IN post: S1/S2 confirm + clear + 100% PASS-THROUGH!)
+    #     - va_toggle_key    @ 0x607f1db0 (Bank 3 < 0x607f2000; hooked at 0x613a03f5 LUT Key Down)
+    #     - va_toggle_key_up @ 0x607f1e60 (Bank 3 < 0x607f2000; hooked at 0x613a042d LUT Key Up)
+    #     - va_step9         @ 0x607f1e80 (Bank 3 < 0x607f2000; hooked at 0x613a0470 dial_step 9-state)
+    #     - va_s1_pass       @ 0x60247380 (Bank 1 < 0x602474c0! ALWAYS loaded at early boot; hooked at 0x600467f3!)
     va_toggle_key = 0x607f1db0
     va_toggle_key_up = 0x607f1e60
     va_step9 = 0x607f1e80
-    va_s1_pass = 0x607f1f30
+    va_s1_pass = 0x60247380
     if nova_card and va_card_draw is not None:
         # (d1) va_toggle_key @ 0x607f1db0
         s_tk = bytearray()
@@ -630,11 +630,19 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_s9 += b"\xdf\xc0\x0c"                             # RET [d2, d3], 12
         place_stub(va_step9, s_s9, 0xb0)
 
-        # (d3) va_s1_pass @ 0x607f1f30 (hooked at 0x600467f3 in central UI_IN publisher — 1 hit per event!)
-        #      - S1 (0x02000100) / S2 (0x02000101): if bit6==1, confirm LUT + clear card + 100% PASS-THROUGH!
-        #      - OK Down (0x02000004): if bit6==1, confirm LUT + clear card + set OK_SWALLOW_OFF=1 + 100% SWALLOW (JMP 0x60046854)!
-        #      - OK Up   (0x02010004): if OK_SWALLOW_OFF==1, clear OK_SWALLOW_OFF + 100% SWALLOW (JMP 0x60046854)!
+        # (d3) va_s1_pass @ 0x60247380 (INSIDE Bank 1 < 0x602474c0! Loaded at early boot!)
+        #      Hooked at 0x600467f3 in central UI_IN publisher (1 hit per event).
+        #      CRITICAL REAL-HARDWARE BOOT GUARD:
+        #        First execute original `MOVBU (0xa262a8ca), d1; CMP 0x77, d1; BNE 0x60046854`
+        #        entirely inside Bank 1! During early boot (0xa262a8ca != 0x77), Bank 3/4 are NOT
+        #        loaded into DRAM yet; this guard returns immediately without touching 0x6080xxxx/0x607fxxxx!
+        check(all(b == 0xFF for b in img[va_s1_pass - BASE:va_s1_pass - BASE + 0x100]),
+              f"Bank 1 cave 0x{va_s1_pass:08x}..0x{va_s1_pass+0x100:08x} not free 0xFF")
         s_s1 = bytearray()
+        s_s1 += bytes.fromhex("fca9caa862a2")               # Original MOVBU (0xa262a8ca), d1
+        s_s1 += b"\xa5\x77"                                 # CMP 0x77, d1 (full UI booted?)
+        s_s1 += b"\xc8\x07"                                 # BEQ +7 (skip 5B JMP when booted!)
+        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x60046854)  # Early boot -> stock return!
         s_s1 += b"\xfc\xcb\x00\x01\x00\x02"                 # CMP 0x02000100, d3 (S1 Down?)
         b_s1_h1 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
         s_s1 += b"\xfc\xcb\x01\x01\x00\x02"                 # CMP 0x02000101, d3 (S2 Down?)
@@ -642,8 +650,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_s1 += b"\xfc\xcb\x04\x00\x00\x02"                 # CMP 0x02000004, d3 (OK Down?)
         b_s1_h3 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
         s_s1 += b"\xfc\xcb\x04\x00\x01\x02"                 # CMP 0x02010004, d3 (OK Up?)
-        s_s1 += b"\xc8\x0b"                                 # BEQ s1_enter (skip 6B+5B = 11B passthrough!)
-        s_s1 += bytes.fromhex("fca9caa862a2")               # Original MOVBU (0xa262a8ca), d1
+        s_s1 += b"\xc8\x07"                                 # BEQ s1_enter (skip 5B JMP; d1 is already 0x77!)
         s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # Fast PASS-THROUGH for all other events!
         s1_enter = len(s_s1)
         for b_h in (b_s1_h1, b_s1_h2, b_s1_h3):
@@ -692,9 +699,8 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_s1 += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"
         s_s1 += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"
         s_s1 += b"\xf8\xfe\x24"
-        s_s1 += bytes.fromhex("fca9caa862a2")               # Original MOVBU (0xa262a8ca), d1
-        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # 100% PASS-THROUGH to stock AF!
-        place_stub(va_s1_pass, s_s1, 0xd0)
+        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # 100% PASS-THROUGH (d1 already 0x77!)
+        place_stub(va_s1_pass, s_s1, 0x100)
 
     # --- 5. Patch ONLY 1 ui_cave site (hold+D-pad L/R) + 4 sd_ind HUD sites ---
     def patch_site(va, old_hex, new_bytes, name):
@@ -711,7 +717,10 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         patch_site(0x613a042d, "dd4b1846ff0000", _jmp32(0x613a042d, va_toggle_key_up) + b"\xcb\xcb", "ui_toggle_key_up_swallow")
         patch_site(0x613a0470, "82dd071846ff0000", _jmp32(0x613a0470, va_step9) + b"\xcb\xcb\xcb", "ui_dial_step_9state")
         patch_site(0x600467f3, "fca9caa862a2", _jmp32(0x600467f3, va_s1_pass) + b"\xcb", "uiin_s1_passthrough")
-        log("  [TOGGLE] LUMIX S9 Toggle Mode active: Short-press=Open/Confirm, Dial/L-R=9-state OFF..8, OK=Confirm, S1=Confirm+AF Pass-through")
+        # Extend real-hardware Bank 3 NAND loader bound (0x60046594) from 0x607f2000 -> 0x607f4000
+        # so nova_lut_card (0x607f2000..0x607f38cc) is loaded into DRAM on real E-M1 Mark III!
+        patch_site(0x60046594, "fccc00207f60", bytes.fromhex("fccc00407f60"), "loader_bank3_extend")
+        log("  [TOGGLE] LUMIX S9 Toggle Mode active (Bank1-safe @ 0x60247380, Bank3 loader -> 0x607f4000)")
 
     # sd_ind HUD: fid=17 + width=112px + live dynamic name from SD QLU40.BIN
     patch_site(0x61640752, "8f30", b"\x8f\x70", "sd_ind_width_tft")
