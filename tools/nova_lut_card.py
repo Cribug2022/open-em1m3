@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""Lumix NOVA-style Live View LUT Switcher Card for Olympus E-M1 Mark III (E139).
+
+Renders a floating translucent obsidian + warm amber-orange LUT switcher card directly onto
+the hardware OSD1 overlay plane (DMA12 @ 0x9c000044, stride DMA18 @ 0x9c00005c * 64) using
+OSD1's native Live View palette (ZERO modification to camera menus!):
+  - 0x1F: Transparent
+  - 0x06: Obsidian translucent glass (61% black)
+  - 0x0F: Charcoal header surface
+  - 0x0C: Slate divider
+  - 0x0D: Metallic gray inactive slot pills
+  - 0x08: Translucent white 1px outer border
+  - 0x0E: Soft silver-white Chinese hints & labels
+  - 0x02: Crisp pure white full mixed-case LUT name (12x22 bold)
+  - 0x01: Pure black text inside amber pill
+  - 0x03: Lumix NOVA warm amber-orange (#FD6900) active pill, top accent bar, arrows & active dot
+"""
+import os
+import struct
+from PIL import Image, ImageDraw, ImageFont
+
+FONT_DIR = r"C:\Windows\Fonts"
+
+# OSD1 Live View native palette indices (verified from E139 VSC hardware palette dump)
+COL_TRANS   = 0x1F  # alpha 0/31
+COL_BLACK   = 0x01  # RGB(0,0,0)     alpha 31/31
+COL_WHITE   = 0x02  # RGB(254,254,254) alpha 31/31
+COL_AMBER   = 0x03  # RGB(253,105,0) alpha 31/31 (NOVA warm amber-orange)
+COL_GLASS   = 0x06  # RGB(0,0,0)     alpha 19/31 (translucent obsidian glass)
+COL_BORDER  = 0x08  # RGB(254,254,254) alpha 17/31 (sleek 1px border)
+COL_AMBER_S = 0x09  # RGB(253,105,0) alpha 17/31 (soft amber glow)
+COL_SLATE   = 0x0C  # RGB(40,40,40)  alpha 19/31 (divider)
+COL_GRAY    = 0x0D  # RGB(72,72,72)  alpha 19/31 (inactive slot dots)
+COL_SILVER  = 0x0E  # RGB(199,199,199) alpha 27/31 (Chinese labels & footer)
+COL_HEADER  = 0x0F  # RGB(20,20,20)  alpha 19/31 (charcoal header strip)
+
+CARD_W = 420
+CARD_H = 96
+CARD_Y = 294
+
+ASCII_W = 12
+ASCII_H = 22
+ASCII_STRIDE = 2  # ceil(12/8) = 2 bytes per row -> 44 bytes per glyph
+
+
+def _load_font(names, size):
+    for n in names:
+        p = os.path.join(FONT_DIR, n)
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+
+def _render_1bit(text, font, w, h, align="left", y_off=0, thresh=110):
+    """Render text to a 1-bit MSB-first packed bitmap (row_bytes * h)."""
+    im = Image.new("L", (w, h), 0)
+    dr = ImageDraw.Draw(im)
+    bbox = dr.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    if align == "center":
+        x = (w - tw) // 2 - bbox[0]
+    else:
+        x = -bbox[0]
+    y = (h - th) // 2 - bbox[1] + y_off
+    dr.text((x, y), text, fill=255, font=font)
+    row_b = (w + 7) // 8
+    out = bytearray(row_b * h)
+    px = im.load()
+    for yy in range(h):
+        for xx in range(w):
+            if px[xx, yy] >= thresh:
+                out[yy * row_b + (xx >> 3)] |= (0x80 >> (xx & 7))
+    return bytes(out), row_b
+
+
+def _render_arrow(direction="left", w=12, h=18):
+    """Render a crisp geometric left/right triangle chevron."""
+    im = Image.new("L", (w, h), 0)
+    dr = ImageDraw.Draw(im)
+    if direction == "left":
+        dr.polygon([(w - 2, 1), (1, h // 2), (w - 2, h - 2)], fill=255)
+    else:
+        dr.polygon([(1, 1), (w - 2, h // 2), (1, h - 2)], fill=255)
+    row_b = (w + 7) // 8
+    out = bytearray(row_b * h)
+    px = im.load()
+    for yy in range(h):
+        for xx in range(w):
+            if px[xx, yy] >= 128:
+                out[yy * row_b + (xx >> 3)] |= (0x80 >> (xx & 7))
+    return bytes(out), row_b
+
+
+def build_bitmap_assets():
+    """Generate all pre-rendered Chinese UI strips, arrows, LUT pill text, and 95-char ASCII font."""
+    f_zh_hdr = _load_font(["msyhbd.ttc", "simhei.ttf", "msyh.ttc"], 14)
+    f_zh_ftr = _load_font(["msyh.ttc", "simhei.ttf"], 13)
+    f_pill   = _load_font(["segoeuib.ttf", "arialbd.ttf"], 12)
+    f_ascii  = _load_font(["segoeuib.ttf", "arialbd.ttf", "segoeui.ttf"], 19)
+
+    pill_bmp, pill_rb   = _render_1bit("LUT", f_pill, 32, 14, align="center", thresh=115)
+    hdr_bmp, hdr_rb     = _render_1bit("实时胶片 LUT", f_zh_hdr, 128, 18, align="left", thresh=105)
+    ftr_bmp, ftr_rb     = _render_1bit("拨盘 / 方向键左右 切换  ·  松开生效", f_zh_ftr, 280, 16, align="center", thresh=100)
+    arr_l_bmp, arr_l_rb = _render_arrow("left", 12, 18)
+    arr_r_bmp, arr_r_rb = _render_arrow("right", 12, 18)
+
+    # 95 printable ASCII glyphs (0x20..0x7E), each 12x22 (2 bytes/row * 22 = 44 bytes)
+    ascii_font = bytearray()
+    for code in range(0x20, 0x7F):
+        ch = chr(code)
+        if ch == " ":
+            ascii_font += bytes(ASCII_STRIDE * ASCII_H)
+            continue
+        im = Image.new("L", (ASCII_W, ASCII_H), 0)
+        dr = ImageDraw.Draw(im)
+        bbox = dr.textbbox((0, 0), ch, font=f_ascii)
+        tw = bbox[2] - bbox[0]
+        x = max(0, (ASCII_W - tw) // 2) - bbox[0]
+        # Consistent baseline alignment using 'H' reference
+        ref = dr.textbbox((0, 0), "Hg", font=f_ascii)
+        y = (ASCII_H - (ref[3] - ref[1])) // 2 - ref[1]
+        dr.text((x, y), ch, fill=255, font=f_ascii)
+        px = im.load()
+        glyph = bytearray(ASCII_STRIDE * ASCII_H)
+        for yy in range(ASCII_H):
+            for xx in range(ASCII_W):
+                if px[xx, yy] >= 110:
+                    glyph[yy * ASCII_STRIDE + (xx >> 3)] |= (0x80 >> (xx & 7))
+        ascii_font += glyph
+
+    return {
+        "pill":  (pill_bmp, 32, 14, pill_rb),
+        "hdr":   (hdr_bmp, 128, 18, hdr_rb),
+        "ftr":   (ftr_bmp, 280, 16, ftr_rb),
+        "arr_l": (arr_l_bmp, 12, 18, arr_l_rb),
+        "arr_r": (arr_r_bmp, 12, 18, arr_r_rb),
+        "ascii": bytes(ascii_font),
+    }
+
+
+def _jmp32(src_va, dst_va):
+    return b"\xdc" + struct.pack("<i", dst_va - src_va)
+
+
+def _call32(src_va, dst_va, mask=0x00, frame=0x00):
+    return b"\xdd" + struct.pack("<i", dst_va - src_va) + bytes([mask, frame])
+
+
+def assemble_nova_lut_card(base_va):
+    """Assemble the complete OSD1 NOVA LUT Switcher Card payload starting at base_va.
+
+    Returns (payload_bytes, va_draw_card, va_clear_card):
+      - va_draw_card:  CALL with d0 = slot (0..7), a0 = ASCII name ptr (NUL-terminated).
+                       Preserves ALL registers (d0..d3, a0..a3)!
+      - va_clear_card: CALL with no args. Clears card rect on both OSD1 buffers to 0x1F.
+                       Preserves ALL registers (d0..d3, a0..a3)!
+    """
+    assets = build_bitmap_assets()
+    buf = bytearray()
+
+    def align4():
+        while len(buf) & 3:
+            buf.append(0x00)
+
+    def place_data(b):
+        align4()
+        va = base_va + len(buf)
+        buf.extend(b)
+        return va
+
+    # 1. Place bitmap assets first so their VAs are known constants
+    va_pill  = place_data(assets["pill"][0])
+    va_hdr   = place_data(assets["hdr"][0])
+    va_ftr   = place_data(assets["ftr"][0])
+    va_arr_l = place_data(assets["arr_l"][0])
+    va_arr_r = place_data(assets["arr_r"][0])
+    va_ascii = place_data(assets["ascii"])
+    align4()
+
+    # =========================================================================
+    # Helper 1: fill_rect(a0=row0_ptr, d0=w, d1=h, d2=stride, d3=color)
+    # Clobbers: a0, a1, d1, d0 (restores none, caller-managed)
+    # =========================================================================
+    va_fill_rect = base_va + len(buf)
+    s = bytearray()
+    # Save d0 (width) in a2? No, use SP: ADD -4, SP; MOV d0, (0, SP)
+    s += b"\xf8\xfe\xfc"                        # ADD -4, SP
+    s += b"\x42\x00"                            # MOV d0, (0, SP) (save w)
+    fr_row = len(s)
+    s += b"\xa5\x00"                            # CMP 0, d1 (h == 0?)
+    b_fr_done = len(s); s += b"\xc8\x00"        # BEQ fr_done
+    s += b"\x91"                                # MOV a0, a1 (col ptr = row ptr)
+    s += b"\x58\x00"                            # MOV (0, SP), d0 (reload w)
+    fr_col = len(s)
+    s += b"\xa0\x00"                            # CMP 0, d0
+    b_fr_next = len(s); s += b"\xc8\x00"        # BEQ fr_next_row
+    s += b"\xf0\x5d"                            # MOVBU d3, (a1)  (src=3, dst=1 -> 0x50 | 3<<2 | 1 = 0x5d)
+    s += b"\x21\x01"                            # ADD 1, a1
+    s += b"\x28\xff"                            # ADD -1, d0
+    s += bytes([0xca, (fr_col - len(s)) & 0xFF])
+    fr_next_row = len(s)
+    s += b"\xf1\x68"                            # ADD d2, a0 (src=2, dst=0 -> 0x60 | 2<<2 | 0 = 0x68)
+    s += b"\x29\xff"                            # ADD -1, d1
+    s += bytes([0xca, (fr_row - len(s)) & 0xFF])
+    fr_done = len(s)
+    s += b"\xf8\xfe\x04"                        # ADD 4, SP
+    s += b"\xdf\x00\x00"                        # RET [], 0
+    s[b_fr_done + 1] = (fr_done - b_fr_done) & 0xFF
+    s[b_fr_next + 1] = (fr_next_row - b_fr_next) & 0xFF
+    buf.extend(s)
+    align4()
+
+    # =========================================================================
+    # Helper 2: blit_1bit(a0=dst_row0, a1=bmp_ptr, d0=row_bytes, d1=h, d2=stride, d3=color)
+    # Draws 1-bit MSB-first bitmap at a0 with color d3 (transparent on 0 bits).
+    # Preserves: a2, a3, d2, d3.
+    # =========================================================================
+    va_blit = base_va + len(buf)
+    s = bytearray()
+    # Stack frame (16B): (0,SP)=row_bytes, (4,SP)=dst_row, (8,SP)=byte_cnt, (12,SP)=bit_mask
+    s += b"\xf8\xfe\xf0"                        # ADD -16, SP
+    s += b"\x42\x00"                            # MOV d0, (0, SP) (save row_bytes)
+    bl_row = len(s)
+    s += b"\xa5\x00"                            # CMP 0, d1 (h == 0?)
+    b_bl_done = len(s); s += b"\xc8\x00"        # BEQ bl_done
+    s += b"\x43\x04"                            # MOV a0, (4, SP) (save dst_row)
+    s += b"\x58\x00"                            # MOV (0, SP), d0 (reload row_bytes)
+    s += b"\x42\x08"                            # MOV d0, (8, SP) (byte_cnt)
+    bl_byte = len(s)
+    s += b"\x58\x08"                            # MOV (8, SP), d0
+    s += b"\xa0\x00"                            # CMP 0, d0
+    b_bl_next = len(s); s += b"\xc8\x00"        # BEQ bl_next_row
+    s += b"\x28\xff\x42\x08"                    # ADD -1, d0; MOV d0, (8, SP)
+    s += b"\xf0\x41"                            # MOVBU (a1), d0 (src=a1->1, dst=d0->0 -> 0x41)
+    s += b"\x21\x01"                            # ADD 1, a1 (bmp_ptr++)
+    # Fast skip if byte == 0 -> ADD 8, a0!
+    s += b"\xa0\x00"                            # CMP 0, d0
+    b_bl_nz = len(s); s += b"\xc9\x00"          # BNE bl_bits
+    s += b"\x20\x08"                            # ADD 8, a0
+    s += bytes([0xca, (bl_byte - len(s)) & 0xFF])
+    bl_bits = len(s)
+    s[b_bl_nz + 1] = (bl_bits - b_bl_nz) & 0xFF
+    # Test 8 bits (bit 7 down to bit 0) using d0 shifted left each step: test bit 7 (0x80)
+    # Save h (d1) in (12, SP) so d1 can be bit loop counter (8)!
+    s += b"\x46\x0c"                            # MOV d1, (12, SP)
+    s += b"\x85\x08"                            # MOV 8, d1
+    bl_bit = len(s)
+    s += b"\xf8\xec\x80"                        # BTST 0x80, d0
+    b_bl_sk = len(s); s += b"\xc8\x00"          # BEQ bl_bit_skip
+    s += b"\xf0\x5c"                            # MOVBU d3, (a0) (src=3, dst=0 -> 0x5c)
+    bl_bit_skip = len(s)
+    s[b_bl_sk + 1] = (bl_bit_skip - b_bl_sk) & 0xFF
+    s += b"\xf8\xc0\x01"                        # ASL 1, d0
+    s += b"\x20\x01"                            # ADD 1, a0
+    s += b"\x29\xff"                            # ADD -1, d1
+    s += b"\xa5\x00"                            # CMP 0, d1
+    s += bytes([0xc9, (bl_bit - len(s)) & 0xFF])
+    s += b"\x59\x0c"                            # MOV (12, SP), d1 (restore h)
+    s += bytes([0xca, (bl_byte - len(s)) & 0xFF])
+    bl_next_row = len(s)
+    s += b"\x5c\x04"                            # MOV (4, SP), a0 (reload dst_row: 0x5c = a0!)
+    s += b"\xf1\x68"                            # ADD d2, a0 (dst_row += stride)
+    s += b"\x29\xff"                            # ADD -1, d1 (h--)
+    s += bytes([0xca, (bl_row - len(s)) & 0xFF])
+    bl_done = len(s)
+    s += b"\xf8\xfe\x10"                        # ADD 16, SP
+    s += b"\xdf\x00\x00"                        # RET [], 0
+    s[b_bl_done + 1] = (bl_done - b_bl_done) & 0xFF
+    s[b_bl_next + 1] = (bl_next_row - b_bl_next) & 0xFF
+    buf.extend(s)
+    align4()
+
+    # =========================================================================
+    # Helper 3: draw_card_into_buf(a2=buf_origin (top-left of card!), d2=stride,
+    #                              d0=slot, a0=name_ptr)
+    # Note: MN103 CALL stores return PC at (0, SP), so locals start at (4, SP)!
+    # =========================================================================
+    va_draw_one = base_va + len(buf)
+    s = bytearray()
+    # 24B frame: (0,SP)=CALL ret slot, 4=slot, 8=name_ptr, 12=loop_i, 16=name_len, 20=cur_x
+    s += b"\xf8\xfe\xe8"                        # ADD -24, SP
+    s += b"\x42\x04"                            # MOV d0, (4, SP)  (slot 0..7)
+    s += b"\x43\x08"                            # MOV a0, (8, SP)  (name_ptr)
+
+    def emit_rect(rx, ry, rw, rh, col):
+        # a0 = a2 + ry*stride + rx
+        nonlocal s
+        if ry == 0:
+            s += b"\x98"                        # MOV a2, a0
+        else:
+            s += b"\x2c" + struct.pack("<H", ry) # MOV ry, d0
+            s += b"\xf2\x48"                    # MUL d2, d0 (src=2, dst=0 -> 0x48)
+            s += b"\x98\xf1\x60"                # MOV a2, a0; ADD d0, a0
+        if rx > 0:
+            s += b"\xfa\xd0" + struct.pack("<H", rx) # ADD rx, a0
+        s += b"\x2c" + struct.pack("<H", rw)    # MOV rw, d0
+        s += b"\x2d" + struct.pack("<H", rh)    # MOV rh, d1
+        s += bytes([0x8f, col])                 # MOV col, d3
+        s += _call32(va_draw_one + len(s), va_fill_rect, 0x00, 0x00)
+
+    def emit_bmp(rx, ry, bmp_va, rb, rh, col):
+        nonlocal s
+        if ry == 0:
+            s += b"\x98"
+        else:
+            s += b"\x2c" + struct.pack("<H", ry)
+            s += b"\xf2\x48"
+            s += b"\x98\xf1\x60"
+        if rx > 0:
+            s += b"\xfa\xd0" + struct.pack("<H", rx)
+        s += b"\xfc\xdd" + struct.pack("<I", bmp_va) # MOV bmp_va, a1
+        s += bytes([0x80, rb])                  # MOV rb, d0
+        s += bytes([0x85, rh])                  # MOV rh, d1
+        s += bytes([0x8f, col])                 # MOV col, d3
+        s += _call32(va_draw_one + len(s), va_blit, 0x00, 0x00)
+
+    # 1. Main Obsidian Translucent Glass body (with 2px chamfered rounded corners!)
+    emit_rect(2, 0, CARD_W - 4, CARD_H, COL_GLASS)
+    emit_rect(0, 2, 2, CARD_H - 4, COL_GLASS)
+    emit_rect(CARD_W - 2, 2, 2, CARD_H - 4, COL_GLASS)
+    # 2. Deep Charcoal Header Strip (y=2..30)
+    emit_rect(2, 2, CARD_W - 4, 28, COL_HEADER)
+    # 3. Sleek 1px Translucent White Border (sides + bottom) & 2px NOVA Warm Amber Top Accent Bar!
+    emit_rect(2, 0, CARD_W - 4, 2, COL_AMBER)           # Top glowing NOVA amber bar!
+    emit_rect(2, CARD_H - 1, CARD_W - 4, 1, COL_BORDER) # Bottom border
+    emit_rect(0, 2, 1, CARD_H - 4, COL_BORDER)          # Left border
+    emit_rect(CARD_W - 1, 2, 1, CARD_H - 4, COL_BORDER) # Right border
+    # 4. Subtle Slate Divider between header and main title
+    emit_rect(12, 30, CARD_W - 24, 1, COL_SLATE)
+    # 5. Header Left: Warm Amber [ LUT ] Pill + Chinese '实时胶片 LUT'
+    emit_rect(14, 7, 36, 16, COL_AMBER)
+    emit_bmp(16, 8, va_pill, assets["pill"][3], assets["pill"][2], COL_BLACK)
+    emit_bmp(58, 7, va_hdr, assets["hdr"][3], assets["hdr"][2], COL_SILVER)
+
+    # 6. Header Right: 8 Slot Indicator Pills (x = 266 + i*18, y = 12)
+    #    Active slot = glowing amber (14x6), Inactive = metallic gray (10x4)
+    s += b"\x00\x42\x0c"                        # CLR d0; MOV d0, (12, SP) (i = 0)
+    dot_loop = len(s)
+    s += b"\x58\x0c"                            # MOV (12, SP), d0 (i)
+    s += b"\xa0\x08"                            # CMP 8, d0
+    b_dot_done = len(s); s += b"\xc8\x00"       # BEQ dot_done
+    # Compute x = 266 + i*18 in d1 -> add to a2 + 12*stride
+    s += b"\x85\x12\xf2\x44"                    # MOV 18, d1; MUL d1, d0 (d0 = i*18)
+    s += b"\xfa\xc0\x0a\x01"                    # ADD 266, d0 (x)
+    s += b"\x98\xf1\x60"                        # MOV a2, a0; ADD d0, a0 (a0 = a2 + x)
+    s += b"\x80\x0c\xf2\x48"                    # MOV 12, d0; MUL d2, d0 (12 * stride)
+    s += b"\xf1\x60"                            # ADD d0, a0 (a0 = a2 + 12*stride + x)
+    # Compare i == slot
+    s += b"\x58\x0c"                            # MOV (12, SP), d0 (i)
+    s += b"\x59\x04"                            # MOV (4, SP), d1 (slot)
+    s += b"\xf1\x04"                            # SUB d1, d0 (sets Z if i == slot)
+    b_dot_act = len(s); s += b"\xc8\x00"        # BEQ dot_active
+    # Inactive pill: offset (+2, +1), 10x4, COL_GRAY
+    s += b"\x20\x02\xf1\x68"                    # ADD 2, a0; ADD stride, a0
+    s += b"\x80\x0a\x85\x04"                    # w=10, h=4
+    s += bytes([0x8f, COL_GRAY])
+    b_dot_draw = len(s); s += b"\xca\x00"       # BRA dot_draw
+    dot_active = len(s)
+    s[b_dot_act + 1] = (dot_active - b_dot_act) & 0xFF
+    s += b"\x80\x0e\x85\x06"                    # w=14, h=6
+    s += bytes([0x8f, COL_AMBER])
+    dot_draw = len(s)
+    s[b_dot_draw + 1] = (dot_draw - b_dot_draw) & 0xFF
+    s += _call32(va_draw_one + len(s), va_fill_rect, 0x00, 0x00)
+    s += b"\x58\x0c\x28\x01\x42\x0c"            # i++
+    s += bytes([0xca, (dot_loop - len(s)) & 0xFF])
+    dot_done = len(s)
+    s[b_dot_done + 1] = (dot_done - b_dot_done) & 0xFF
+
+    # 7. Flanking Warm Amber Arrows (◀ @ x=22, ▶ @ x=386, y=44)
+    emit_bmp(22, 44, va_arr_l, assets["arr_l"][3], assets["arr_l"][2], COL_AMBER)
+    emit_bmp(386, 44, va_arr_r, assets["arr_r"][3], assets["arr_r"][2], COL_AMBER)
+
+    # 8. Footer Chinese Hint ('拨盘 / 方向键左右 切换 · 松开生效' @ x=70, y=74)
+    emit_bmp(70, 74, va_ftr, assets["ftr"][3], assets["ftr"][2], COL_SILVER)
+
+    # 9. Dynamic Centered Full Mixed-Case LUT Name from SD card (y=41, 12x22 bold white!)
+    #    If name_ptr[5] == '|', skip past '|' to display full name!
+    s += b"\x5c\x08"                            # MOV (8, SP), a0 (name_ptr)
+    s += b"\xf8\x40\x05"                        # MOVBU (5, a0), d0
+    s += b"\xa0\x7c"                            # CMP '|', d0
+    b_np = len(s); s += b"\xc9\x00"             # BNE no_pipe
+    s += b"\x20\x06\x43\x08"                    # ADD 6, a0; MOV a0, (8, SP)
+    no_pipe = len(s)
+    s[b_np + 1] = (no_pipe - b_np) & 0xFF
+    # Measure strlen (max 24 chars)
+    s += b"\x00"                                # CLR d0 (len = 0)
+    len_lp = len(s)
+    s += b"\xa0\x18"                            # CMP 24, d0
+    b_ldn1 = len(s); s += b"\xc8\x00"           # BEQ len_done
+    s += b"\xf0\x44"                            # MOVBU (a0), d1
+    s += b"\xa5\x00"                            # CMP 0, d1
+    b_ldn2 = len(s); s += b"\xc8\x00"           # BEQ len_done
+    s += b"\x20\x01\x28\x01"                    # a0++; d0++
+    s += bytes([0xca, (len_lp - len(s)) & 0xFF])
+    len_done = len(s)
+    s[b_ldn1 + 1] = (len_done - b_ldn1) & 0xFF
+    s[b_ldn2 + 1] = (len_done - b_ldn2) & 0xFF
+    s += b"\x42\x10"                            # MOV d0, (16, SP) (save len)
+    # Compute start_x = (420 - len*12) >> 1 = 210 - len*6
+    s += b"\x85\x06\xf2\x44"                    # MOV 6, d1; MUL d1, d0 (len * 6)
+    s += b"\xf2\x30\xfa\xc0\xd3\x00"            # NOT d0; ADD 211, d0 (= 210 - len*6)
+    s += b"\x42\x14"                            # MOV d0, (20, SP) (cur_x)
+    s += b"\x00\x42\x0c"                        # CLR d0; MOV d0, (12, SP) (char idx = 0)
+    ch_lp = len(s)
+    s += b"\x58\x0c\x59\x10\xf1\x04"            # d0 = idx; d1 = len; SUB d1, d0
+    b_ch_dn = len(s); s += b"\xc8\x00"          # BEQ ch_done
+    # Load char ch = name_ptr[idx]
+    s += b"\x5c\x08\x58\x0c\xf1\x60"            # a0 = name_ptr + idx
+    s += b"\xf0\x40"                            # MOVBU (a0), d0 (ch)
+    s += b"\xa0\x20"                            # CMP 0x20, d0
+    b_ch_sk1 = len(s); s += b"\xc0\x00"         # BLT ch_next
+    s += b"\xa0\x7e"                            # CMP 0x7E, d0
+    b_ch_sk2 = len(s); s += b"\xc1\x00"         # BGT ch_next
+    s += b"\x28\xe0"                            # ADD -32, d0 (ch - 0x20)
+    s += b"\x85\x2c\xf2\x44"                    # MOV 44, d1; MUL d1, d0 (glyph offset)
+    s += b"\xfc\xdd" + struct.pack("<I", va_ascii) # MOV va_ascii, a1
+    s += b"\xf1\x61"                            # ADD d0, a1 (src=0, dst=1 -> 0x61)
+    # Compute dst = a2 + 41*stride + cur_x
+    s += b"\x80\x29\xf2\x48"                    # MOV 41, d0; MUL d2, d0 (41 * stride)
+    s += b"\x98\xf1\x60"                        # MOV a2, a0; ADD d0, a0
+    s += b"\x58\x14\xf1\x60"                    # MOV (20, SP), d0 (cur_x); ADD d0, a0
+    s += bytes([0x80, ASCII_STRIDE, 0x85, ASCII_H, 0x8f, COL_WHITE])
+    s += _call32(va_draw_one + len(s), va_blit, 0x00, 0x00)
+    ch_next = len(s)
+    s[b_ch_sk1 + 1] = (ch_next - b_ch_sk1) & 0xFF
+    s[b_ch_sk2 + 1] = (ch_next - b_ch_sk2) & 0xFF
+    s += b"\x58\x14\x28\x0c\x42\x14"            # cur_x += 12
+    s += b"\x58\x0c\x28\x01\x42\x0c"            # idx++
+    s += bytes([0xca, (ch_lp - len(s)) & 0xFF])
+    ch_done = len(s)
+    s[b_ch_dn + 1] = (ch_done - b_ch_dn) & 0xFF
+
+    s += b"\xf8\xfe\x18"                        # ADD 24, SP
+    s += b"\xdf\x00\x00"                        # RET [], 0
+    buf.extend(s)
+    align4()
+
+    # =========================================================================
+    # Helper 4: get_osd1_geom() -> returns a2 = card_origin_buf1, a3 = card_origin_buf2 (or 0), d2 = stride
+    # Reads VSC DMA12 (0x9c000044), DMA18 (0x9c00005c), AREA10 (0x9c0000c8).
+    # =========================================================================
+    va_geom = base_va + len(buf)
+    s = bytearray()
+    # Read buf1 = *(u32*)0x9c000044 into a2
+    s += b"\xfc\xa2\x44\x00\x00\x9c"            # MOV (0x9c000044), a2
+    # Check buf1 >= 0xa0000000 (valid uncached RAM), else return a2 = 0
+    s += b"\x9e\xf8\xc4\x1c\xa0\x0a"            # MOV a2, d0? Wait: f1 d8 = MOV a2, d0!
+    # Let's use exact f1 d8!
+    s = bytearray()
+    s += b"\xfc\xa2\x44\x00\x00\x9c"            # MOV (0x9c000044), a2 (DMA12 = OSD1 base)
+    s += b"\xfc\xa6\x5c\x00\x00\x9c"            # MOV (0x9c00005c), d2 (DMA18 = stride/64)
+    s += b"\xf8\xc2\x06"                        # ASL 6, d2 (stride = DMA18 * 64)
+    # Check d2 >= 640 (if 0, skip)
+    s += b"\xfa\xca\x80\x02"                    # CMP 640, d2
+    b_bad = len(s); s += b"\xc0\x00"            # BLT geom_bad
+    # Compute sibling buffer a3: if a2 == 0xafe50000 -> 0xafca0000; elif a2 == 0xafca0000 -> 0xafe50000; else 0
+    s += b"\x00\xf1\xe3"                        # CLR d0; MOV d0, a3 (a3 = 0)
+    s += b"\xfc\xd8\x00\x00\xe5\xaf"            # CMP 0xafe50000, a2? Wait: fc da! Let's use d0!
+    s = bytearray()
+    s += b"\xfc\xa2\x44\x00\x00\x9c"            # MOV (0x9c000044), a2
+    s += b"\xfc\xa6\x5c\x00\x00\x9c"            # MOV (0x9c00005c), d2
+    s += b"\xf8\xc2\x06"                        # ASL 6, d2 (stride)
+    s += b"\xfa\xca\x80\x02"                    # CMP 640, d2
+    b_bad = len(s); s += b"\xc0\x00"            # BLT geom_bad
+    s += b"\xf1\xd8"                            # MOV a2, d0
+    s += b"\xfc\xc8\x00\x00\xe5\xaf"            # CMP 0xafe50000, d0
+    b_is_e5 = len(s); s += b"\xc8\x00"          # BEQ is_e5
+    s += b"\xfc\xc8\x00\x00\xca\xaf"            # CMP 0xafca0000, d0
+    b_is_ca = len(s); s += b"\xc8\x00"          # BEQ is_ca
+    s += b"\x00\xf1\xe3"                        # CLR d0; MOV d0, a3 (a3 = 0)
+    b_got_a3 = len(s); s += b"\xca\x00"         # BRA got_a3
+    is_e5 = len(s)
+    s[b_is_e5 + 1] = (is_e5 - b_is_e5) & 0xFF
+    s += b"\xfc\xdf\x00\x00\xca\xaf"            # MOV 0xafca0000, a3
+    b_got_a3_2 = len(s); s += b"\xca\x00"
+    is_ca = len(s)
+    s[b_is_ca + 1] = (is_ca - b_is_ca) & 0xFF
+    s += b"\xfc\xdf\x00\x00\xe5\xaf"            # MOV 0xafe50000, a3
+    got_a3 = len(s)
+    s[b_got_a3 + 1] = (got_a3 - b_got_a3) & 0xFF
+    s[b_got_a3_2 + 1] = (got_a3 - b_got_a3_2) & 0xFF
+    # Compute card_off = CARD_Y * stride + ((screen_w - CARD_W) >> 1)
+    # Read screen_w = (*(u32*)0x9c0000c8) & 0xFFFF (VSC MMIO requires 32-bit reads!)
+    s += b"\xfc\xa4\xc8\x00\x00\x9c"            # MOV (0x9c0000c8), d0
+    s += b"\xfa\xe0\xff\xff"                    # AND 0xFFFF, d0
+    s += b"\xfa\xc8\xa4\x01"                    # CMP 420, d0
+    b_w_ok = len(s); s += b"\xc2\x00"           # BGE w_ok
+    s += b"\x2c\xd0\x02"                        # MOV 720, d0 (fallback)
+    w_ok = len(s)
+    s[b_w_ok + 1] = (w_ok - b_w_ok) & 0xFF
+    s += b"\xfa\xc0\x5c\xfe"                    # ADD -420, d0 (screen_w - 420)
+    s += b"\xf8\xc4\x01"                        # LSR 1, d0 (card_x)
+    s += b"\x2d" + struct.pack("<H", CARD_Y)    # MOV CARD_Y, d1
+    s += b"\xf2\x49"                            # MUL d2, d1 (src=2, dst=1 -> 0x49: CARD_Y * stride)
+    s += b"\xe4"                                # ADD d1, d0 (card_off = CARD_Y*stride + card_x)
+    s += b"\xf1\x62"                            # ADD d0, a2 (src=0, dst=2 -> 0x62)
+    s += b"\xbf\x00"                            # CMP 0, a3
+    b_no_a3 = len(s); s += b"\xc8\x00"          # BEQ no_a3
+    s += b"\xf1\x63"                            # ADD d0, a3 (src=0, dst=3 -> 0x63)
+    no_a3 = len(s)
+    s[b_no_a3 + 1] = (no_a3 - b_no_a3) & 0xFF
+    s += b"\xdf\x00\x00"                        # RET [], 0
+    geom_bad = len(s)
+    s[b_bad + 1] = (geom_bad - b_bad) & 0xFF
+    s += b"\x00\xf1\xe2\xf1\xe3"                # a2 = 0, a3 = 0
+    s += b"\xdf\x00\x00"                        # RET [], 0
+    buf.extend(s)
+    align4()
+
+    # =========================================================================
+    # Public Entry 1: va_draw_card(d0=slot, a0=name_ptr)
+    # Preserves ALL registers (d0..d3, a0..a3)! Leaves (0, SP) free for CALL ret!
+    # =========================================================================
+    va_draw_card = base_va + len(buf)
+    s = bytearray()
+    # Save d0..d3, a0..a3 at (4, SP)..(32, SP) (36B frame; (0, SP) reserved for CALL!)
+    s += b"\xf8\xfe\xdc"                        # ADD -36, SP
+    s += b"\x42\x04\x46\x08\x4a\x0c\x4e\x10"    # save d0..d3
+    s += b"\x43\x14\x47\x18\x4b\x1c\x4f\x20"    # save a0..a3
+    s += _call32(va_draw_card + len(s), va_geom, 0x00, 0x00)
+    s += b"\xba\x00"                            # CMP 0, a2
+    b_dc_end = len(s); s += b"\xc8\x00"         # BEQ dc_end
+    # Draw into buf1 (a2)
+    s += b"\x58\x04\x5c\x14"                    # reload d0=slot, a0=name_ptr
+    s += _call32(va_draw_card + len(s), va_draw_one, 0x00, 0x00)
+    # Draw into buf2 (a3) if non-zero
+    s += b"\xbf\x00"                            # CMP 0, a3
+    b_dc_end2 = len(s); s += b"\xc8\x00"        # BEQ dc_end
+    s += b"\x9e"                                # MOV a3, a2 (0x90 | 3<<2 | 2 = 0x9e)
+    s += b"\x58\x04\x5c\x14"                    # reload d0=slot, a0=name_ptr
+    s += _call32(va_draw_card + len(s), va_draw_one, 0x00, 0x00)
+    dc_end = len(s)
+    s[b_dc_end + 1] = (dc_end - b_dc_end) & 0xFF
+    s[b_dc_end2 + 1] = (dc_end - b_dc_end2) & 0xFF
+    s += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"    # restore d0..d3
+    s += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"    # restore a0..a3
+    s += b"\xf8\xfe\x24"                        # ADD 36, SP
+    s += b"\xdf\x00\x00"                        # RET [], 0
+    buf.extend(s)
+    align4()
+
+    # =========================================================================
+    # Public Entry 2: va_clear_card()
+    # Clears the 420x96 card rect to COL_TRANS (0x1F) on both OSD1 buffers.
+    # Preserves ALL registers (d0..d3, a0..a3)! Leaves (0, SP) free for CALL ret!
+    # =========================================================================
+    va_clear_card = base_va + len(buf)
+    s = bytearray()
+    s += b"\xf8\xfe\xdc"                        # ADD -36, SP
+    s += b"\x42\x04\x46\x08\x4a\x0c\x4e\x10"    # save d0..d3
+    s += b"\x43\x14\x47\x18\x4b\x1c\x4f\x20"    # save a0..a3
+    s += _call32(va_clear_card + len(s), va_geom, 0x00, 0x00)
+    s += b"\xba\x00"                            # CMP 0, a2
+    b_cc_end = len(s); s += b"\xc8\x00"         # BEQ cc_end
+    s += b"\x98"                                # MOV a2, a0
+    s += b"\x2c" + struct.pack("<H", CARD_W)
+    s += b"\x2d" + struct.pack("<H", CARD_H)
+    s += bytes([0x8f, COL_TRANS])
+    s += _call32(va_clear_card + len(s), va_fill_rect, 0x00, 0x00)
+    s += b"\xbf\x00"                            # CMP 0, a3
+    b_cc_end2 = len(s); s += b"\xc8\x00"        # BEQ cc_end
+    s += b"\x9c"                                # MOV a3, a0
+    s += b"\x2c" + struct.pack("<H", CARD_W)
+    s += b"\x2d" + struct.pack("<H", CARD_H)
+    s += bytes([0x8f, COL_TRANS])
+    s += _call32(va_clear_card + len(s), va_fill_rect, 0x00, 0x00)
+    cc_end = len(s)
+    s[b_cc_end + 1] = (cc_end - b_cc_end) & 0xFF
+    s[b_cc_end2 + 1] = (cc_end - b_cc_end2) & 0xFF
+    s += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"    # restore d0..d3
+    s += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"    # restore a0..a3
+    s += b"\xf8\xfe\x24"                        # ADD 36, SP
+    s += b"\xdf\x00\x00"                        # RET [], 0
+    buf.extend(s)
+    align4()
+
+    return bytes(buf), va_draw_card, va_clear_card
+
+
+if __name__ == "__main__":
+    payload, v_draw, v_clr = assemble_nova_lut_card(0x607f1e00)
+    print(f"NOVA LUT Card payload: {len(payload)} bytes (draw=0x{v_draw:08x}, clear=0x{v_clr:08x})")

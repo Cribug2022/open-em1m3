@@ -195,7 +195,7 @@ def _derive_slot_labels(quasi_cfg):
     return labels
 
 
-def apply_lut_ux_enhancements(img, quasi_cfg, nova_ui=False, log=print):
+def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     """Apply Quasi LUT UX & dynamic SD-name enhancements (strict-audited in om-emu):
       1. Fix H1 left-tab preview blank row (sibling 0x13ce descriptors 0x611b3aac & 0x6120b17c).
       2. Full film names in H1 menu ('1. Classic Chrome'..'8. CineStill 800T').
@@ -315,6 +315,20 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_ui=False, log=print):
     s_dp[b_sw3 + 1] = swallow - b_sw3
     place_stub(va_dpad, s_dp, 0x100)
 
+    # Optional: assemble Lumix NOVA-style Live View OSD1 LUT Switcher Card @ 0x607f1e00
+    va_card_draw = None
+    va_card_clear = None
+    if nova_card:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import nova_lut_card
+        card_va = 0x607f1e00
+        card_payload, va_card_draw, va_card_clear = nova_lut_card.assemble_nova_lut_card(card_va)
+        c_off = card_va - BASE
+        check(all(b == 0xFF for b in img[c_off:c_off + len(card_payload)]),
+              f"PRE_BLOB_A cave 0x{card_va:08x}..0x{card_va+len(card_payload):08x} not free 0xFF")
+        img[c_off:c_off + len(card_payload)] = card_payload
+        log(f"  [NOVA-CARD] OSD1 LUT Switcher Card @ 0x{card_va:08x} ({len(card_payload)}B, draw=0x{va_card_draw:08x}, clear=0x{va_card_clear:08x})")
+
     # (b) hud_set_dynamic @ 0x607f1c00 (reads live ASCII name from SD QLU40.BIN chunk2+10400+slot*20 -> UTF-16LE @ a2+128)
     #     Preserves d3 (HUD width!), a2 (QSC4), a3 (widget); writes UTF-16LE ptr to (12, SP).
     #     When nova_ui=True and LUT key is HELD ((28, a2) & 0x60 != 0), expands width to 440px
@@ -342,6 +356,21 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_ui=False, log=print):
     s_hs += _jmp32(va_hset + len(s_hs), 0x61640776)
     has_name = len(s_hs)
     s_hs[b_has_name + 1] = (has_name - b_has_name) & 0xFF
+    if nova_card and va_card_draw is not None:
+        # When LUT key is HELD ((28, a2) & 0x60 != 0), draw NOVA OSD1 LUT Switcher Card!
+        # When released, clear the card cleanly back to transparent!
+        s_hs += b"\xf8\x42\x1c"                             # MOVBU (28, a2), d0
+        s_hs += b"\xf8\xe0\x60"                             # AND 0x60, d0
+        s_hs += b"\xa0\x00"                                 # CMP 0, d0
+        b_nc_clr = len(s_hs); s_hs += b"\xc8\x00"           # BEQ do_clear
+        s_hs += b"\x88"                                     # MOV d2, d0 (slot 0..7; a0 is already &NAMES[slot]!)
+        s_hs += _call32(va_hset + len(s_hs), va_card_draw, 0x00, 0x00)
+        b_nc_dn = len(s_hs); s_hs += b"\xca\x00"            # BRA card_done
+        do_clear = len(s_hs)
+        s_hs[b_nc_clr + 1] = (do_clear - b_nc_clr) & 0xFF
+        s_hs += _call32(va_hset + len(s_hs), va_card_clear, 0x00, 0x00)
+        card_done = len(s_hs)
+        s_hs[b_nc_dn + 1] = (card_done - b_nc_dn) & 0xFF
     # Prepare destination buffer a1 = a2 + 128 (12B in uncached QSC4 RAM)
     s_hs += b"\x99"                                         # MOV a2, a1
     s_hs += b"\xfa\xd1" + struct.pack("<H", HUD_BUF_OFF)    # ADD 128, a1
@@ -413,18 +442,20 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_ui=False, log=print):
     s_hs[b_ok2 + 1] = (emit_ch - b_ok2) & 0xFF
     s_hs[b_sk3 + 1] = (copy_loop - b_sk3) & 0xFF
     s_hs[b_sk4 + 1] = (copy_loop - b_sk4) & 0xFF
-    place_stub(va_hset, s_hs, 0x180 if nova_ui else 0xe0)
+    place_stub(va_hset, s_hs, 0x180 if nova_card else 0xe0)
 
-    # (c) hud_rst @ 0x607f1ce0 (or 0x607f1d80 in nova_ui) (restore fid=25 when hiding HUD)
-    va_hrst = 0x607f1d80 if nova_ui else 0x607f1ce0
+    # (c) hud_rst @ 0x607f1ce0 (or 0x607f1d80 in nova_card) (restore fid=25 when hiding HUD)
+    va_hrst = 0x607f1d80 if nova_card else 0x607f1ce0
     s_hr = bytearray()
+    if nova_card and va_card_clear is not None:
+        s_hr += _call32(va_hrst + len(s_hr), va_card_clear, 0x00, 0x00)
     s_hr += b"\x80\x19"                                     # MOV 25, d0
     s_hr += b"\xfa\x73\x80\x00"                             # MOVHU d0, (128, a3)
     s_hr += b"\x00"                                         # CLR d0
     s_hr += b"\x9c"                                         # MOV a3, a0
     s_hr += _call32(va_hrst + len(s_hr), 0x60ead618, 0xE0, 0x10)
     s_hr += _jmp32(va_hrst + len(s_hr), 0x616407ee)
-    place_stub(va_hrst, s_hr, 0x20)
+    place_stub(va_hrst, s_hr, 0x40 if nova_card else 0x20)
 
     # --- 5. Patch ONLY 1 ui_cave site (hold+D-pad L/R) + 4 sd_ind HUD sites ---
     def patch_site(va, old_hex, new_bytes, name):
@@ -780,7 +811,7 @@ def collect_source_b_patches(profile_path, quasi_asset_path, quasi_cfg):
 
 def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_bank_out=None,
                    quality="fast", zh_localize=True, use_film_pack=True, high_bitrate=False,
-                   xpan=False, longpress=False, nova_ui=False, log=print):
+                   xpan=False, longpress=False, nova_ui=False, nova_card=False, log=print):
     """Build the merged E-M1 Mark III custom firmware and verify all checksums."""
     stock_path = Path(stock_path).resolve()
     output_path = Path(output_path).resolve()
@@ -842,10 +873,10 @@ def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_ba
         apply_zh_localization(img, plains, log=log)
 
     log("4b. Applying Quasi LUT UX enhancements (H1 preview, film names, cinema HUD fid=17, D-pad L/R)...")
-    apply_lut_ux_enhancements(img, quasi_cfg, nova_ui=nova_ui, log=log)
+    apply_lut_ux_enhancements(img, quasi_cfg, nova_card=nova_card, log=log)
 
     if nova_ui:
-        log("4b+. Applying Lumix NOVA-style Warm Amber-Gold OSD theme & wide Live View LUT switcher...")
+        log("4b+. Applying Lumix NOVA-style Warm Amber-Gold OSD theme...")
         apply_nova_amber_palette(img, log=log)
 
     if high_bitrate:
@@ -910,7 +941,8 @@ def main():
     ap.add_argument("--high-bitrate", action="store_true", help="Enable experimental 4K 160M / 1080p SF 100M / F 60M video bitrate mod")
     ap.add_argument("--xpan", action="store_true", help="Enable Hasselblad XPAN 65:24 aspect ratio with XPAN icons (panorama)")
     ap.add_argument("--longpress", action="store_true", help="Enable second long-press function on 12 buttons (second_longpress)")
-    ap.add_argument("--nova-ui", action="store_true", help="Enable Lumix NOVA-style Warm Amber-Gold OSD theme + wide Live View LUT switcher")
+    ap.add_argument("--nova-ui", action="store_true", help="Enable Lumix NOVA-style Warm Amber-Gold OSD theme")
+    ap.add_argument("--nova-card", action="store_true", help="Enable Lumix NOVA-style Live View OSD1 LUT Switcher Card")
     args = ap.parse_args()
     build_firmware(
         stock_path=args.stock,
@@ -925,6 +957,7 @@ def main():
         xpan=args.xpan,
         longpress=args.longpress,
         nova_ui=args.nova_ui,
+        nova_card=args.nova_card,
     )
 
 
