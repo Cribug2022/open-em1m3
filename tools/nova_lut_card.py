@@ -25,7 +25,7 @@ FONT_DIR = r"C:\Windows\Fonts"
 COL_TRANS   = 0x1F  # alpha 0/31
 COL_BLACK   = 0x01  # RGB(0,0,0)     alpha 31/31
 COL_WHITE   = 0x02  # RGB(254,254,254) alpha 31/31
-COL_AMBER   = 0x03  # RGB(253,105,0) alpha 31/31 (NOVA warm amber-orange)
+COL_AMBER   = 0x14  # Unused OSD1 slot 20 -> programmed to Olympus native #D4FF00 (0x1f7f07d5)!
 COL_GLASS   = 0x06  # RGB(0,0,0)     alpha 19/31 (translucent obsidian glass)
 COL_BORDER  = 0x08  # RGB(254,254,254) alpha 17/31 (sleek 1px border)
 COL_AMBER_S = 0x09  # RGB(253,105,0) alpha 17/31 (soft amber glow)
@@ -519,6 +519,10 @@ def assemble_nova_lut_card(base_va):
     s += b"\xf8\xfe\xdc"                        # ADD -36, SP
     s += b"\x42\x04\x46\x08\x4a\x0c\x4e\x10"    # save d0..d3
     s += b"\x43\x14\x47\x18\x4b\x1c\x4f\x20"    # save a0..a3
+    # Program unused OSD1 palette slot 20 (0x14) in both VSC banks to Olympus native #D4FF00 (0x1f7f07d5)
+    s += b"\xfc\xcc\xd5\x07\x7f\x1f"            # MOV 0x1f7f07d5, d0
+    s += b"\xfc\x81\x50\x08\x00\x9c"            # MOV d0, (0x9c000850) (OSD1 bank 0, idx 20)
+    s += b"\xfc\x81\x50\x0a\x00\x9c"            # MOV d0, (0x9c000a50) (OSD1 bank 1, idx 20)
     s += _call32(va_draw_card + len(s), va_geom, 0x00, 0x00)
     s += b"\xba\x00"                            # CMP 0, a2
     b_dc_end = len(s); s += b"\xc8\x00"         # BEQ dc_end
