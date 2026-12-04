@@ -195,7 +195,7 @@ def _derive_slot_labels(quasi_cfg):
     return labels
 
 
-def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
+def apply_lut_ux_enhancements(img, quasi_cfg, nova_ui=False, log=print):
     """Apply Quasi LUT UX & dynamic SD-name enhancements (strict-audited in om-emu):
       1. Fix H1 left-tab preview blank row (sibling 0x13ce descriptors 0x611b3aac & 0x6120b17c).
       2. Full film names in H1 menu ('1. Classic Chrome'..'8. CineStill 800T').
@@ -317,6 +317,8 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
 
     # (b) hud_set_dynamic @ 0x607f1c00 (reads live ASCII name from SD QLU40.BIN chunk2+10400+slot*20 -> UTF-16LE @ a2+128)
     #     Preserves d3 (HUD width!), a2 (QSC4), a3 (widget); writes UTF-16LE ptr to (12, SP).
+    #     When nova_ui=True and LUT key is HELD ((28, a2) & 0x60 != 0), expands width to 440px
+    #     and displays FULL LUT name framed as '-1:CLASSIC-CHROME-' while switching!
     va_hset = 0x607f1c00
     s_hs = bytearray()
     s_hs += b"\x80\x11"                                     # MOV 17, d0
@@ -330,7 +332,16 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     s_hs += b"\xf1\x60"                                     # ADD d0, a0 (a0 = &NAMES[slot])
     s_hs += b"\xf0\x40"                                     # MOVBU (a0), d0
     s_hs += b"\xa0\x00"                                     # CMP 0, d0
-    b_fb = len(s_hs); s_hs += b"\xc8\x00"                   # BEQ fallback (empty name -> built-in label)
+    b_has_name = len(s_hs); s_hs += b"\xc9\x00"             # BNE has_name (skip inline fallback)
+    # Inline fallback when SD NAMES[slot] is empty -> built-in label
+    s_hs += b"\x88"                                         # MOV d2, d0
+    s_hs += b"\xf8\xc0\x04"                                 # ASL 4, d0
+    s_hs += b"\xfc\xdc" + struct.pack("<I", hud_str_base)   # MOV hud_str_base, a0
+    s_hs += b"\xf1\x50"                                     # ADD a0, d0
+    s_hs += b"\x42\x0c"                                     # MOV d0, (12, SP)
+    s_hs += _jmp32(va_hset + len(s_hs), 0x61640776)
+    has_name = len(s_hs)
+    s_hs[b_has_name + 1] = (has_name - b_has_name) & 0xFF
     # Prepare destination buffer a1 = a2 + 128 (12B in uncached QSC4 RAM)
     s_hs += b"\x99"                                         # MOV a2, a1
     s_hs += b"\xfa\xd1" + struct.pack("<H", HUD_BUF_OFF)    # ADD 128, a1
@@ -390,14 +401,6 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     s_hs += b"\xfa\xc0" + struct.pack("<H", HUD_BUF_OFF)    # ADD 128, d0
     s_hs += b"\x42\x0c"                                     # MOV d0, (12, SP)
     s_hs += _jmp32(va_hset + len(s_hs), 0x61640776)
-    fallback = len(s_hs)
-    s_hs += b"\x88"                                         # MOV d2, d0
-    s_hs += b"\xf8\xc0\x04"                                 # ASL 4, d0
-    s_hs += b"\xfc\xdc" + struct.pack("<I", hud_str_base)   # MOV hud_str_base, a0
-    s_hs += b"\xf1\x50"                                     # ADD a0, d0
-    s_hs += b"\x42\x0c"                                     # MOV d0, (12, SP)
-    s_hs += _jmp32(va_hset + len(s_hs), 0x61640776)
-    s_hs[b_fb + 1] = (fallback - b_fb) & 0xFF
     s_hs[b_v1 + 1] = (verbatim_5 - b_v1) & 0xFF
     s_hs[b_auto + 1] = (auto_prefix - b_auto) & 0xFF
     s_hs[b_lp0 + 1] = (copy_loop - b_lp0) & 0xFF
@@ -410,10 +413,10 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
     s_hs[b_ok2 + 1] = (emit_ch - b_ok2) & 0xFF
     s_hs[b_sk3 + 1] = (copy_loop - b_sk3) & 0xFF
     s_hs[b_sk4 + 1] = (copy_loop - b_sk4) & 0xFF
-    place_stub(va_hset, s_hs, 0xe0)
+    place_stub(va_hset, s_hs, 0x180 if nova_ui else 0xe0)
 
-    # (c) hud_rst @ 0x607f1ce0 (restore fid=25 when hiding HUD)
-    va_hrst = 0x607f1ce0
+    # (c) hud_rst @ 0x607f1ce0 (or 0x607f1d80 in nova_ui) (restore fid=25 when hiding HUD)
+    va_hrst = 0x607f1d80 if nova_ui else 0x607f1ce0
     s_hr = bytearray()
     s_hr += b"\x80\x19"                                     # MOV 25, d0
     s_hr += b"\xfa\x73\x80\x00"                             # MOVHU d0, (128, a3)
@@ -443,6 +446,94 @@ def apply_lut_ux_enhancements(img, quasi_cfg, log=print):
 
     log("  [UX] EVF/LCD HUD dynamic SD names active (reads QLU40.BIN NAMES @ chunk2+10400, fid=17, 112px)")
     log("  [UX] Controls: Short-press=ON/OFF, Hold + Dial OR Hold + D-pad Left/Right = Prev/Next LUT")
+
+
+def apply_nova_amber_palette(img, log=print):
+    """Lumix NOVA-inspired Obsidian + Warm Amber-Gold theme via VSC palette writer @ 0x6004492f.
+
+    Transforms Olympus neon lime-green YCbCr highlight entries (0x76<=Cr<=0x8b, Cb<=0x5c, Y>=0x45)
+    into silky warm amber-gold (#FFB700..#845B00) in real time, preserving exact alpha, brightness
+    gradient, and every other UI color (white, gray, red, blue, orange) untouched.
+    """
+    va_pal = 0x607f1dc0
+    off_pal = va_pal - BASE
+    check(all(b == 0xFF for b in img[off_pal:off_pal + 0x100]),
+          "PRE_BLOB_A cave 0x607f1dc0..0x607f1ec0 is not free 0xFF")
+
+    s = bytearray()
+    # Save d0, d1, d3 on stack (12B)
+    s += b"\xf8\xfe\xf4"                                    # ADD -12, SP
+    s += b"\x42\x00"                                        # MOV d0, (0, SP)
+    s += b"\x46\x04"                                        # MOV d1, (4, SP)
+    s += b"\x4e\x08"                                        # MOV d3, (8, SP)
+    # Extract Cr = (a0 >> 16) & 0xFF into d0; check 0x76 <= Cr <= 0x8B
+    s += b"\xf1\xd0"                                        # MOV a0, d0
+    s += b"\xf8\xc4\x10"                                    # LSR 16, d0
+    s += b"\xf8\xe0\xff"                                    # AND 0xFF, d0
+    s += b"\xfa\xc8\x76\x00"                                # CMP 0x76, d0
+    b_sk1 = len(s); s += b"\xc0\x00"                        # BLT skip
+    s += b"\xfa\xc8\x8b\x00"                                # CMP 0x8B, d0
+    b_sk2 = len(s); s += b"\xc1\x00"                        # BGT skip
+    # Extract Cb = (a0 >> 8) & 0xFF into d1; check Cb <= 0x5C
+    s += b"\xf1\xd1"                                        # MOV a0, d1
+    s += b"\xf8\xc5\x08"                                    # LSR 8, d1
+    s += b"\xf8\xe1\xff"                                    # AND 0xFF, d1
+    s += b"\xfa\xc9\x5c\x00"                                # CMP 0x5C, d1
+    b_sk3 = len(s); s += b"\xc1\x00"                        # BGT skip
+    # Extract Y = a0 & 0xFF into d3; check Y >= 0x45
+    s += b"\xf1\xd3"                                        # MOV a0, d3
+    s += b"\xf8\xe3\xff"                                    # AND 0xFF, d3
+    s += b"\xfa\xcb\x45\x00"                                # CMP 0x45, d3
+    b_sk4 = len(s); s += b"\xc0\x00"                        # BLT skip
+    # sat = 0x80 - Cb = (~Cb) + 0x81 in d1
+    s += b"\xf2\x31"                                        # NOT d1
+    s += b"\xfa\xc1\x81\x00"                                # ADD 0x81, d1 (sat = 0x80 - Cb)
+    s += b"\xf8\xc5\x01"                                    # LSR 1, d1 (sat >> 1)
+    s += b"\xe4"                                            # ADD d1, d0 (new_Cr = Cr + (sat >> 1))
+    s += b"\xf8\xc0\x10"                                    # ASL 16, d0 (new_Cr << 16)
+    s += b"\xf8\xc5\x01"                                    # LSR 1, d1 (sat >> 2)
+    s += b"\xf1\x07"                                        # SUB d1, d3 (new_Y = Y - (sat >> 2))
+    s += b"\xf2\x1c"                                        # OR d3, d0 ((new_Cr << 16) | new_Y)
+    s += b"\xf1\xd1"                                        # MOV a0, d1
+    s += b"\xfc\xe1\x00\xff\x00\xff"                        # AND 0xFF00FF00, d1 (keep alpha & Cb)
+    s += b"\xf2\x14"                                        # OR d1, d0
+    s += b"\xf1\xe0"                                        # MOV d0, a0 (write back NOVA amber-gold!)
+    skip = len(s)
+    # Restore d0, d1, d3 and return via RETS (shared helper for OSD3 @ 0x600448fa & OSD2 @ 0x6004492f!)
+    s += b"\x58\x00"                                        # MOV (0, SP), d0
+    s += b"\x59\x04"                                        # MOV (4, SP), d1
+    s += b"\x5b\x08"                                        # MOV (8, SP), d3
+    s += b"\xf8\xfe\x0c"                                    # ADD 12, SP
+    s += b"\xdf\x00\x00"                                    # RET [], 0 (matches CALL ..., 0x00, 0x00)
+    for b_off in (b_sk1, b_sk2, b_sk3, b_sk4):
+        disp = skip - b_off
+        check(0 < disp < 127, f"nova_pal skip branch overflow: {disp}")
+        s[b_off + 1] = disp & 0xFF
+
+    # Entry 1: OSD3 hook @ 0x600448fa (f1 ed f3 c9 bf 01)
+    va_osd3 = va_pal + len(s)
+    s += _call32(va_pal + len(s), va_pal, 0x00, 0x00)       # CALL nova_transform_a0
+    s += b"\xf1\xed\xf3\xc9\xbf\x01"                        # MOV d3, a1; MOV a0, (a1); CMP 1, a3
+    s += _jmp32(va_pal + len(s), 0x60044900)
+
+    # Entry 2: OSD2 hook @ 0x6004492f (f1 e9 f3 cd bf 02)
+    va_osd2 = va_pal + len(s)
+    s += _call32(va_pal + len(s), va_pal, 0x00, 0x00)       # CALL nova_transform_a0
+    s += b"\xf1\xe9\xf3\xcd\xbf\x02"                        # MOV d2, a1; MOV a0, (a1); CMP 2, a3
+    s += _jmp32(va_pal + len(s), 0x60044935)
+
+    check(len(s) <= 0x100, f"nova_pal stub too large: {len(s)}")
+    img[off_pal:off_pal + len(s)] = s
+
+    # Patch BOTH VSC palette stores (OSD3 @ 0x600448fa + OSD2 @ 0x6004492f)
+    for hook_va, old_hex, target_va, tag in [
+        (0x600448fa, "f1edf3c9bf01", va_osd3, "OSD3"),
+        (0x6004492f, "f1e9f3cdbf02", va_osd2, "OSD2"),
+    ]:
+        h_off = hook_va - BASE
+        check(bytes(img[h_off:h_off + 6]) == bytes.fromhex(old_hex), f"VSC {tag} hook mismatch @ 0x{hook_va:08x}")
+        img[h_off:h_off + 6] = _jmp32(hook_va, target_va) + b"\xcb"
+    log(f"  [NOVA] Warm Amber-Gold OSD theme active (OSD3+OSD2 palette hooks -> 0x{va_pal:08x}, {len(s)}B)")
 
 
 def apply_video_bitrate_mod(img, plains, log=print):
@@ -689,7 +780,7 @@ def collect_source_b_patches(profile_path, quasi_asset_path, quasi_cfg):
 
 def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_bank_out=None,
                    quality="fast", zh_localize=True, use_film_pack=True, high_bitrate=False,
-                   xpan=False, longpress=False, log=print):
+                   xpan=False, longpress=False, nova_ui=False, log=print):
     """Build the merged E-M1 Mark III custom firmware and verify all checksums."""
     stock_path = Path(stock_path).resolve()
     output_path = Path(output_path).resolve()
@@ -751,7 +842,11 @@ def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_ba
         apply_zh_localization(img, plains, log=log)
 
     log("4b. Applying Quasi LUT UX enhancements (H1 preview, film names, cinema HUD fid=17, D-pad L/R)...")
-    apply_lut_ux_enhancements(img, quasi_cfg, log=log)
+    apply_lut_ux_enhancements(img, quasi_cfg, nova_ui=nova_ui, log=log)
+
+    if nova_ui:
+        log("4b+. Applying Lumix NOVA-style Warm Amber-Gold OSD theme & wide Live View LUT switcher...")
+        apply_nova_amber_palette(img, log=log)
 
     if high_bitrate:
         log("4c. Applying experimental H.264 high-bitrate video mod (4K 160M / 1080p SF 100M / F 60M)...")
@@ -815,6 +910,7 @@ def main():
     ap.add_argument("--high-bitrate", action="store_true", help="Enable experimental 4K 160M / 1080p SF 100M / F 60M video bitrate mod")
     ap.add_argument("--xpan", action="store_true", help="Enable Hasselblad XPAN 65:24 aspect ratio with XPAN icons (panorama)")
     ap.add_argument("--longpress", action="store_true", help="Enable second long-press function on 12 buttons (second_longpress)")
+    ap.add_argument("--nova-ui", action="store_true", help="Enable Lumix NOVA-style Warm Amber-Gold OSD theme + wide Live View LUT switcher")
     args = ap.parse_args()
     build_firmware(
         stock_path=args.stock,
@@ -828,6 +924,7 @@ def main():
         high_bitrate=args.high_bitrate,
         xpan=args.xpan,
         longpress=args.longpress,
+        nova_ui=args.nova_ui,
     )
 
 
