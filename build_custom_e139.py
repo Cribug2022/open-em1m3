@@ -357,20 +357,21 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     has_name = len(s_hs)
     s_hs[b_has_name + 1] = (has_name - b_has_name) & 0xFF
     if nova_card and va_card_draw is not None:
-        # When LUT key is HELD ((28, a2) & 0x60 != 0), draw NOVA OSD1 LUT Switcher Card!
-        # When released, clear the card cleanly back to transparent!
+        # In NOVA card mode, replace the old 4:RIC corner text completely:
+        #   - LUT key HELD -> draw NOVA OSD1 Switcher Card & hide old a3 text widget
+        #   - LUT key RELEASED -> clear NOVA card & hide old a3 text widget
+        va_hrst = 0x607f1d80
+        va_hrst_hide_only = va_hrst + 7  # right after the 7-byte CALL va_card_clear in hud_rst!
         s_hs += b"\xf8\x42\x1c"                             # MOVBU (28, a2), d0
         s_hs += b"\xf8\xe0\x60"                             # AND 0x60, d0
         s_hs += b"\xa0\x00"                                 # CMP 0, d0
         b_nc_clr = len(s_hs); s_hs += b"\xc8\x00"           # BEQ do_clear
-        s_hs += b"\x88"                                     # MOV d2, d0 (slot 0..7; a0 is already &NAMES[slot]!)
+        s_hs += b"\x88"                                     # MOV d2, d0 (slot 0..7; a0 = &NAMES[slot])
         s_hs += _call32(va_hset + len(s_hs), va_card_draw, 0x00, 0x00)
-        b_nc_dn = len(s_hs); s_hs += b"\xca\x00"            # BRA card_done
+        s_hs += _jmp32(va_hset + len(s_hs), va_hrst_hide_only)
         do_clear = len(s_hs)
         s_hs[b_nc_clr + 1] = (do_clear - b_nc_clr) & 0xFF
-        s_hs += _call32(va_hset + len(s_hs), va_card_clear, 0x00, 0x00)
-        card_done = len(s_hs)
-        s_hs[b_nc_dn + 1] = (card_done - b_nc_dn) & 0xFF
+        s_hs += _jmp32(va_hset + len(s_hs), va_hrst)        # clear card + hide a3!
     # Prepare destination buffer a1 = a2 + 128 (12B in uncached QSC4 RAM)
     s_hs += b"\x99"                                         # MOV a2, a1
     s_hs += b"\xfa\xd1" + struct.pack("<H", HUD_BUF_OFF)    # ADD 128, a1
