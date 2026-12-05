@@ -461,7 +461,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
     b_sw2 = len(s_dp); s_dp += b"\xc9\x00"                  # BNE swallow (debounce)
     s_dp += b"\x80\x03"                                     # MOV 3, d0 (3-frame debounce)
     s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])              # MOVBU d0, (124, a0)
-    # d0 is already +1 (next LUT)!
+    s_dp += b"\x80\x01"                                     # MOV +1, d0 (next LUT! Must reload after MOV 3!)
     do_step = len(s_dp)
     s_dp += alloc_b3.call(len(s_dp), 0x613a0470, 0xC0, 0x0C)  # CALL dial_step [d2,d3], 12
     s_dp += alloc_b3.call(len(s_dp), 0x60801c78, 0x00, 0x00)  # reload a0 = QSC4
@@ -739,8 +739,9 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         s_tk += b"\xf8\xe0\x9f\xf8\x50\x1c"                 # clear bit6 & bit5
         s_tk += b"\x00" + bytes([0xf8, 0x50, DPAD_HELD_OFF])
         s_tk += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
-        s_tk += bytes([0xf8, 0x50, LUT_KEY_HELD_OFF])       # latch = 0 (press fully handled)
-        s_tk += bytes([0xfa, 0x50, LATCH_TTL_OFF, 0x00])          # TTL = 0
+        # Keep LUT_KEY_HELD_OFF=1 and LATCH_TTL_OFF=3 (set at entry!) so Hits 2..6 of this
+        # SAME closing press are swallowed instead of immediately re-opening the card on Hit 2!
+        # Key Up (or 3-frame TTL in va_osd1_flip) will clear LUT_KEY_HELD_OFF cleanly.
         s_tk += bytes([0xfa, 0x50, TOGGLE_COOLDOWN_OFF, 0x00])    # hold-lock released
         s_tk += alloc_b3.call(len(s_tk), va_card_clear, 0x00, 0x00)
         s_tk += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
@@ -971,7 +972,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         s_of += b"\xa5\x00"                                 # CMP 0, d1
         b_ttl_1 = len(s_of); s_of += b"\xc9\x00"            # BNE ttl_done (still counting)
         ttl_wedge = len(s_of)
-        s_of += b"\x01"                                     # CLR d1
+        s_of += b"\x04"                                     # CLR d1 (0x04! NOT 0x01 which is MOV d0,(abs16)!)
         s_of += bytes([0xf8, 0x54, LUT_KEY_HELD_OFF])       # latch = 0
         s_of += bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])    # drop the hold-lock too
         ttl_done = len(s_of)
@@ -1019,7 +1020,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         s_of += b"\xf8\x27\x08"                             # MOV (8, a3), a1 (bank_ptr)
         s_of += b"\xb5\x00"                                 # CMP 0, a1
         b_of_d4 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_draw_on
-        s_of += b"\xfa\x27\xfc\x3f"                         # MOV (16380, a3), a1 (chunk2)
+        s_of += b"\xfa\x25\xfc\x3f"                         # MOV (16380, a1), a1 (chunk2 from bank_ptr, NOT QSC4!)
         s_of += b"\xb5\x00"                                 # CMP 0, a1
         b_of_d5 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_draw_on
         s_of += b"\x58\x24"                                 # MOV (36, SP), d0 (slot)
@@ -1073,7 +1074,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         # va_s1_pass + the whole NOVA card payload + va_osd1_flip are all loaded at boot.
         # 0x6024A000 is still far below Bank 1's real end (0x6024f1c0), and that whole tail is
         # free 0xFF, so nothing is lost by loading it.
-        patch_site(0x60046584, "fcccc0742460", bytes.fromhex("fccc0000a460"), "loader_bank1_nova_card")
+        patch_site(0x60046584, "fcccc0742460", bytes.fromhex("fccc00a02460"), "loader_bank1_nova_card")
         log(f"  [TOGGLE] LUMIX S9 Toggle Mode active (Bank1-loaded: s1_pass @ 0x{va_s1_pass:08x}, "
             f"card @ 0x{alloc_card.start:08x}, osd1_flip @ 0x{va_osd1_flip:08x}, loader_bank1 -> 0x6024A000)")
         log(f"  [TOGGLE] Bank3 stubs: {alloc_b3.summary()}")
