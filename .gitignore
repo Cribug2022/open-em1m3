@@ -1,0 +1,22 @@
+# Large firmware binaries, executables & SD card images (never commit vendor blobs)
+*.BIN
+*.bin
+*.img
+*.exe
+stock/
+build/
+dist/
+scratch/
+
+# Cloned upstream reference repositories
+E-M1-Miii/
+oly_fw_analysis/
+om-emu/
+om-c-firmware/
+
+# Local IDE / agent metadata & Python caches
+.workbuddy/
+.vscode/
+__pycache__/
+*.pyc
+.venv/

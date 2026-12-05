@@ -1,0 +1,3 @@
+# Core dependencies for build_custom_e139.py and tools/e139_lut_tool.py
+numpy>=1.24.0
+Pillow>=10.0.0
