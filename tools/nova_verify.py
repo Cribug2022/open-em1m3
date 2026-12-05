@@ -38,10 +38,9 @@ SESSION = ROOT / "om-emu" / "emu" / "bin" / "session.mjs"
 # Snapshot tags taken while the card must be on screen (open, stepper cycle, D-pad).
 # Tags whose key press confirms / exits the card are checked the other way round.
 EXIT_TAGS = {"s1", "ok", "menu", "play", "modedial", "s2"}
-# Baseline states: tag -> baseline dump prefix in build/card_baseline
-BASELINE = {"open": "base_off", "slot1": "base_s1"}
-# card02_keyup is the same OFF frame as open; s2 tag collides with its own state, so the
-# third baseline (slot 2) is matched by cycle position instead (see below).
+# Baseline states: snapshot tag -> dump prefix in build/card_baseline.  Only the two
+# states a baseline was captured for are compared byte for byte; every other state is
+# checked structurally (painted / cleared), which is what the 闪退 criterion needs.
 
 
 def run_session(script: Path, patch: str, out_dir: Path, card: str | None,
@@ -102,7 +101,6 @@ def main(argv: list[str]) -> int:
 
     # ---- 1. STATE: probe QSC4, render the script -----------------------------
     qsc4 = nova_sweep.probe_qsc4(patch, args.card)
-    extra = ["--no-card"] if args.no_card else []
     script = out_dir / "sweep.txt"
     script.write_text(nova_sweep.render(sym, qsc4, with_dumps=True), encoding="utf-8")
     steps = sum(1 for ln in script.read_text(encoding="utf-8").splitlines()
