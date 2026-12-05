@@ -9,6 +9,53 @@ the two original A/B builds.
 
 ---
 
+## v1.6.1 -- LUT key latch (real-hardware fix round 2)
+
+Reported on the camera after the first round shipped:
+
+1. the card only appeared after pressing the LUT key several times;
+2. assigning LUT to a custom shortcut made the card stop appearing at all;
+3. confirming a LUT with **OK** or a **half-press** inside the card killed the key for good.
+
+### Root cause
+
+`va_toggle_key` debounces the LUT key with a one-byte latch (`126, a0`), because Olympus
+delivers a single physical press to ~6 subscribers.  That latch was cleared **only** by the
+Key Up hook (`va_toggle_key_up`).  Whenever that event never arrived -- a release inside the
+LUT UI, an OK/S1 press that the stub swallows, a shortcut function key that does not pair
+Down with Up -- the latch stayed at `1` and every later press was dropped at the stub entry:
+first "press it several times", then "never again".
+
+A second, independent defect made it worse: the close branch required `cooldown == 0`
+before it would close, and the opening press set the cooldown to `0xFF`, so a press that had
+already been released still had to wait out 12 frames of cooldown before it could close.
+
+A third one was in the fix itself: the new TTL byte lives at offset **145**, written with
+the `f8` disp8 form.  That displacement is **signed**, so `0x91` meant `a0-111` and the
+TTL was never stored where it was read -- the countdown silently did nothing.
+
+### Fixed
+
+* The latch now carries its own expiry (`LATCH_TTL_OFF`, 12 OSD1 flips, ~0.2 s at 60 fps),
+  decremented in `va_osd1_flip` **before** the bit6 test so a frozen countdown can never
+  wedge the key when the camera clears bit6 by itself.
+* Entry logic: `latch == 0` **or** `ttl == 0` starts a new press; a duplicate hit is only
+  swallowed while the latch is still live.
+* Close branch swallows only `cooldown == 0xFF` (the opening key is still physically down),
+  so a single press closes immediately -- no more "press twice to close".
+* `va_s1_pass` (OK / S1 / S2 / MENU / PLAY / mode dial) and the close path now clear the
+  latch, TTL and hold-lock, which is what makes the key usable again right after confirming.
+* All QSC4 offsets >= 0x80 use the `fa` 16-bit-offset form; the `f8` group is signed 8-bit.
+
+### Tests
+
+* New `tools/nova_latch_test.py`: 12 assertions driving the real stubs (lost Up, duplicate
+  dispatch, TTL recovery, OK / S1 confirm + reopen, back-to-back press cycles).
+* `nova_sweep.py` now treats a rapid double press as *open then close* (the toggle contract)
+  and re-opens the card before the dial test; `nova_verify.py` counts `double` as an exit tag.
+
+---
+
 ## v1.6.1 -- NOVA LUT Switcher Card (fix round)
 
 ### Fixed

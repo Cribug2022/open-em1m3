@@ -111,6 +111,33 @@ It exits non-zero unless all four groups pass:
 Run it three times to cover the SD-card variants (a QLU40.BIN bank present, a formatted
 card without one, and an empty/unformatted card): all three must pass.
 
+### LUT key latch
+
+`nova_verify.py` proves the card *renders*; it does not prove the **key** keeps working
+after a lost Key Up.  The Olympus dispatcher delivers one physical press ~6 times, so the
+stub debounces with a latch -- and on real hardware the matching Key Up can go missing
+(release inside the LUT UI, a swallowed OK/S1, a shortcut function key that never sends Up).
+`nova_latch_test.py` covers exactly that, driving the real stubs:
+
+```bash
+python tools/nova_latch_test.py --symbols build/X.symbols.json \
+                                --patch   build/X.om_emu_patch.json
+```
+
+Twelve assertions, all measured on the OSD1 card band: lost-Up open, duplicate dispatch,
+close/reopen after the latch TTL expires, OK and S1 confirm followed by an immediate reopen
+(the "never opens again" report), and back-to-back press/release cycles.
+
+The latch expires after `LATCH_TTL_FRAMES` (12) OSD1 flips -- ~0.2 s at 60 fps -- so a lost
+Up heals by itself instead of wedging the key until reboot.  The countdown runs before the
+bit6 test on purpose: the camera clears bit6 by itself when another overlay takes the
+screen, and a countdown gated on bit6 would freeze there.
+
+> QSC4 offsets >= 0x80 (`144` hold-lock, `145` latch TTL) **must** use the `fa` 16-bit
+> displacement form.  The `f8` group takes a signed 8-bit displacement, so `f8 50 91`
+> writes to `a0-111`, not to offset 145 -- that exact typo silently disabled the first
+> version of the TTL fix.
+
 Lower-level pieces, if you need them:
 
 ```bash
@@ -155,6 +182,7 @@ tools/nova_lut_card.py      OSD1 LUT Switcher Card: bitmap assets + MN10300 rend
 tools/nova_image.py         stock+overlay -> VA-addressable image; region audit
 tools/nova_sweep.py         renders the emulator regression script from a symbol table
 tools/nova_verify.py        one-command emulator verification (crash / render / exit / cost)
+tools/nova_latch_test.py    LUT-key latch regression (lost Up, duplicate dispatch, OK reopen)
 tools/e139_lut_tool.py      PC-side .cube -> QLU4x.BIN packer (PyInstaller -> exe)
 CONFLICT_REPORT.md          known address conflicts between the individual mods
 HHHR_12FRAMES_RESEARCH.md   hand-held high-res shot-count research notes

@@ -37,7 +37,7 @@ SESSION = ROOT / "om-emu" / "emu" / "bin" / "session.mjs"
 
 # Snapshot tags taken while the card must be on screen (open, stepper cycle, D-pad).
 # Tags whose key press confirms / exits the card are checked the other way round.
-EXIT_TAGS = {"s1", "ok", "menu", "play", "modedial", "s2"}
+EXIT_TAGS = {"s1", "ok", "menu", "play", "modedial", "s2", "double"}
 # Baseline states: snapshot tag -> dump prefix in build/card_baseline.  Only the two
 # states a baseline was captured for are compared byte for byte; every other state is
 # checked structurally (painted / cleared), which is what the 闪退 criterion needs.
