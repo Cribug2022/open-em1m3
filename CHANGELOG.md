@@ -9,6 +9,58 @@ the two original A/B builds.
 
 ---
 
+## v1.6.1 -- LUT UI stability (real-hardware fix round 3)
+
+Reported on the camera after round 2: the earlier symptoms were still there, the D-pad could
+only ever reach the first look (the dial worked), and selecting the third look crashed.
+
+**This round's root causes**
+
+1. **Each look step repainted the whole card.** `va_step9` called `va_card_draw` on every step.
+   A repaint is ~296K instructions (420x96 baked per look). A fast dial spin steps two or three
+   looks inside one frame, so two or three full repaints stacked into a single frame -- that is
+   what took the UI down around the third look. The stepper now only raises the dirty bit
+   (`(29,a0) |= 1`) and lets `va_osd1_flip` re-composite on the next frame, so any number of
+   steps costs exactly ONE repaint. Per-step cost dropped from ~300K instructions to ~50.
+
+2. **The D-pad debounce flag was a latch with no expiry.** `va_dpad` set (124, a0) on Left/Right
+   Down and cleared it only on Left/Right Up. Olympus drops that Up when the key is released
+   inside the LUT UI (our stub swallows it), after an OK/S1 confirm, or for a shortcut-assigned
+   function key. Once set, every later Down looked like a duplicate of the same press and was
+   swallowed -- the D-pad reached look 1 and never moved again. It is now a 3-frame countdown
+   decremented in `va_osd1_flip`, so a lost Up heals in a few frames.
+
+3. **`va_dpad` trusted the caller's `a0`.** All of its debounce state lives at `(offsets, a0)`;
+   if `a0` is anything but QSC4 the flag is written into an unrelated structure that nothing
+   decrements. It now re-fetches QSC4 with the stock getter on entry.
+
+4. **The stepper produced a state the reference never emits.** `(28,a0)` is: bits0..3 = 0-based
+   slot, bit4 = look enabled, bit5 = dirty, bit6 = UI active. Round 1/2's stepper cleared bit4
+   when the index wrapped, leaving `(bit5=1, bit4=0)`. It now always sets bit4 (`| 0x30`) and
+   wraps to look 1, matching the upstream reference byte for byte.
+
+**Two self-inflicted bugs found while validating this round** (both caught by the emulator, both
+committed only after the fix):
+
+* dropping `AND 0xC0,d1` while editing the store path made the slot bits OR-accumulate:
+  `0xF1 | 0x30 | 2 == 0xF3`, so stepping went 0, 1, 3, 7 instead of 0, 1, 2, 3;
+* the lower bound was `CMP 0` (accepting `new_idx == 0`), so stepping *down* from look 1 stored
+  slot `-1` and produced `(28,a0) == 0xFF`. The bound is now `CMP 1`.
+
+**Verification** (om-emu, E139): 194 steps / 0 faults in all three SD configurations (bank
+present, card without QLU40.BIN, empty slot), 25 sampled states rendered and byte-identical to
+the baseline where a baseline exists, 8-look forward and backward walk correct and lossless
+(returning to look 1 reproduces the baseline card byte for byte), 12/12 latch cases pass.
+D-pad key injection is not expressible in the emulator's script language (`d3=` is unsupported),
+so fix 2/3 are covered by code review only -- see the risk note.
+
+**Still unverified**: whether a shortcut-assigned LUT key reaches the `0xCCF` dispatch at all.
+The entry gate at `0x613a0388` requires `(0xa26d69d4) & 0x3be == 0x3be`; the emulator pins that
+word to 0 and therefore never exercises the real key path (every emulator test calls the stubs
+directly). If a key still does nothing on hardware, that gate is the next thing to instrument.
+
+---
+
 ## v1.6.1 -- LUT key latch (real-hardware fix round 2)
 
 Reported on the camera after the first round shipped:

@@ -122,7 +122,11 @@ def render(sym: dict, qsc4: int | None = None, with_dumps: bool = False) -> str:
         # drawn into one OSD1 buffer is invisible until the plane that is actually
         # being scanned out has been re-composited, so sampling before a flip measures
         # a transient (and would report a perfectly healthy card as "missing").
-        out = ["wait:400"] if with_dumps else []
+        # 800 rather than 400 ms: the look stepper now only raises a dirty flag and lets
+        # va_osd1_flip re-composite on the next frame (a fast dial spin must cost ONE
+        # repaint, not one per step).  At the emulator's ~4 flips/s a 400 ms window can
+        # still land before that frame and dump the previous look.
+        out = ["wait:800"] if with_dumps else []
         out.extend(state)
         if band:
             n_snap[0] += 1

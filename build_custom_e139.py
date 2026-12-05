@@ -307,7 +307,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
     Every stub is placed through a CaveAllocator, so free-space, overlap and region-limit
     violations are hard build errors instead of silent firmware corruption.
     """
-    DPAD_HELD_OFF = 124       # 0x7c: 1B debounce flag inside 16KB uncached QSC4 RAM (0xa1xxxxxx)
+    DPAD_HELD_OFF = 124       # 0x7c: 1B D-pad debounce countdown (frames left), 0 = idle
     PREV_LUT_OFF = 125        # 0x7d: 1B saved prev_lut_idx (ON/OFF + slot) on Toggle open
     LUT_KEY_HELD_OFF = 126    # 0x7e: 1B edge-latch for LUT key Down/Up (Olympus dispatches key 6x!)
     OK_SWALLOW_OFF = 127      # 0x7f: 1B latch so all 6 OK:down hits are swallowed without opening SCP
@@ -324,8 +324,13 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
     # latch at 1 and EVERY later press was dropped at the entry: the "press it several
     # times before it shows up" report, and after confirming with OK / half-press, "it
     # never opens again". The latch now carries its own expiry, decremented once per OSD1
-    # flip, so a lost Up heals after at most LATCH_TTL_FRAMES (~0.2 s at 60 fps).
-    LATCH_TTL_FRAMES = 12
+    # flip, so a lost Up heals after at most LATCH_TTL_FRAMES.
+    # 12 was measured against the 60 fps desktop emulator, but the camera does not flip OSD1
+    # at 60 fps while the LUT card is up -- at 10-15 fps that same 12 dragged the latch out to
+    # ~1 s, so every press inside that window was swallowed and the key felt like it needed
+    # several tries.  One physical press is delivered ~6 times inside a SINGLE frame, so 3
+    # frames still debounces the repeat dispatch with room to spare.
+    LATCH_TTL_FRAMES = 3
     BUILTIN_LUT_COUNT = 8     # used whenever the SD QLU40.BIN bank is absent / empty / corrupt
 
     # --- 1. Fix H1 left-tab preview blank row (sibling 0x13ce H1 group descriptors) ---
@@ -408,6 +413,14 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
     #         clear lut_overlay_active + clear OSD1 card + pass through to 0x613a03dc!
     #     (Note: OK key 0x02000004/0x02010004 and S1/S2 0x02000100/01 are handled atomically in va_s1_pass!)
     s_dp = bytearray()
+    # Never trust the caller's a0 here.  Everything below debounces through (124, a0), so if
+    # a0 were anything other than QSC4 the flag would be written into an unrelated structure
+    # that nothing ever decrements -- which is exactly the "D-pad reaches the first look and
+    # then stops working" failure: the first Down sets the flag, and every later Down is
+    # treated as a duplicate of that same press forever.  Re-fetch it explicitly.
+    s_dp += alloc_b3.call(len(s_dp), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+    s_dp += b"\xb0\x00"                                     # CMP 0, a0
+    b_dp_nq = len(s_dp); s_dp += b"\xc8\x00"                # BEQ dp_no_qsc4 (pass through)
     s_dp += b"\xfc\xcb\x12\x00\x00\x01"                     # CMP 0x01000012, d3 (Left Down?)
     b_ldn = len(s_dp); s_dp += b"\xc8\x00"                  # BEQ is_left_dn
     s_dp += b"\xfc\xcb\x16\x00\x00\x01"                     # CMP 0x01000016, d3 (Right Down?)
@@ -420,6 +433,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         # In Toggle Mode, NEVER clear bit6 in va_dpad!
         # Real hardware sends idle/key-list events (e.g. 0x01000006) through ui_cave right after key release;
         # ALL real exit keys (S1, S2, OK, MENU, PLAY, Mode Dial) are handled atomically in va_s1_pass!
+        dp_no_qsc4 = len(s_dp)
         s_dp += alloc_b3.jmp(len(s_dp), 0x613a03dc)
     else:
         # Hold mode: any other key clears debounce & bit6/5 and passes through
@@ -427,6 +441,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])
         s_dp += b"\xf8\xe1\x9f"
         s_dp += b"\xf8\x54\x1c"
+        dp_no_qsc4 = len(s_dp)
         s_dp += alloc_b3.jmp(len(s_dp), 0x613a03dc)
     is_lr_up = len(s_dp)
     s_dp += b"\x00"                                         # CLR d0
@@ -436,7 +451,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
     s_dp += bytes([0xf8, 0x40, DPAD_HELD_OFF])              # MOVBU (124, a0), d0
     s_dp += b"\xa0\x00"                                     # CMP 0, d0
     b_sw1 = len(s_dp); s_dp += b"\xc9\x00"                  # BNE swallow (debounce)
-    s_dp += b"\x80\x01"                                     # MOV 1, d0
+    s_dp += b"\x80\x03"                                     # MOV 3, d0 (3-frame debounce)
     s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])              # MOVBU d0, (124, a0)
     s_dp += b"\x80\xff"                                     # MOV -1, d0 (prev LUT)
     b_go = len(s_dp); s_dp += b"\xca\x00"                   # BRA do_step
@@ -444,7 +459,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
     s_dp += bytes([0xf8, 0x40, DPAD_HELD_OFF])              # MOVBU (124, a0), d0
     s_dp += b"\xa0\x00"                                     # CMP 0, d0
     b_sw2 = len(s_dp); s_dp += b"\xc9\x00"                  # BNE swallow (debounce)
-    s_dp += b"\x80\x01"                                     # MOV 1, d0
+    s_dp += b"\x80\x03"                                     # MOV 3, d0 (3-frame debounce)
     s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])              # MOVBU d0, (124, a0)
     # d0 is already +1 (next LUT)!
     do_step = len(s_dp)
@@ -460,7 +475,8 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
     for b_idx, tgt, tag in [(b_ldn, is_left_dn, "dpad/left_dn"), (b_rdn, is_right_dn, "dpad/right_dn"),
                             (b_lup, is_lr_up, "dpad/lr_up1"), (b_rup, is_lr_up, "dpad/lr_up2"),
                             (b_sw1, swallow, "dpad/sw1"), (b_go, do_step, "dpad/do_step"),
-                            (b_sw2, swallow, "dpad/sw2"), (b_sw3, swallow, "dpad/sw3")]:
+                            (b_sw2, swallow, "dpad/sw2"), (b_sw3, swallow, "dpad/sw3"),
+                            (b_dp_nq, dp_no_qsc4, "dpad/noq")]:
         s_dp[b_idx + 1] = rel8(b_idx, tgt, tag)
     va_dpad = alloc_b3.take("dpad", s_dp)
 
@@ -782,56 +798,35 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         s_s9 += b"\x84\xf8\xe0\x0f\x28\x01"                 # MOV d1, d0; AND 0x0F, d0; ADD 1, d0
         do_add = len(s_s9)
         s_s9 += b"\xe8"                                     # ADD d2, d0 (new_idx = cur_idx + delta)
-        s_s9 += b"\xa0\x00"                                 # CMP 0, d0
+        s_s9 += b"\xa0\x01"                                 # CMP 1, d0 (new_idx <= 0 must wrap!)
         b_s9_ge0 = len(s_s9); s_s9 += b"\xc2\x00"           # BGE chk_hi
         s_s9 += b"\x8c"                                     # MOV d3, d0 (wrap -1 -> count)
         b_s9_wr = len(s_s9); s_s9 += b"\xca\x00"            # BRA write_state
         chk_hi = len(s_s9)
         s_s9 += b"\xac"                                     # CMP d3, d0 (d0 - count)
         b_s9_wr2 = len(s_s9); s_s9 += b"\xc3\x00"           # BLE write_state (<= count)
-        s_s9 += b"\x00"                                     # CLR d0 (wrap count+1 -> 0 = OFF)
+        s_s9 += b"\x80\x01"                                 # MOV 1, d0 (wrap -> look 1, never OFF)
         write_state = len(s_s9)
-        # Store new state into (28, a0) preserving bit7..6 and setting bit5
-        s_s9 += b"\xf8\xe1\xc0\xf8\xe5\x20"                 # d1 = (d1 & 0xC0) | 0x20
-        s_s9 += b"\xa0\x00"                                 # CMP 0, d0 (new_idx == 0 -> OFF?)
-        b_s9_off = len(s_s9); s_s9 += b"\xc8\x00"           # BEQ store_off
-        # ON: d0 = slot = new_idx - 1; d1 |= 0x10 | slot
-        s_s9 += b"\x28\xff\xf8\xe5\x10\xf2\x11"             # ADD -1, d0; OR 0x10, d1; OR d0, d1
+        # Store the new state.  bit4 (look enabled) is ALWAYS set here, exactly like the
+        # reference stepper: turning the dial while the look is off turns it ON.  The previous
+        # revision cleared bit4 when the index wrapped, leaving the firmware in a
+        # (bit5=1, bit4=0) combination the reference never emits.
+        s_s9 += b"\xf8\xe1\xc0\x28\xff\xf8\xe5\x30\xf2\x11"  # d1 = (d1 & 0xC0) | 0x30 | slot
         s_s9 += b"\xf8\x54\x1c"                             # MOVBU d1, (28, a0)
+        # Dirty flag ONLY -- do NOT repaint the card here.
+        # A fast dial spin steps several looks inside ONE frame, and each repaint of the 420x96
+        # card costs ~296K instructions.  Three of them stacked into a single frame is what took
+        # the UI down when the third look was reached.  va_osd1_flip re-composites every frame
+        # while bit6 is set, so the card still follows the dial -- with exactly one paint no
+        # matter how far the dial spun.
         s_s9 += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
-        # Immediately redraw card for slot d0 (live SD name, else built-in fallback)!
-        s_s9 += b"\x82"                                     # MOV d0, d2 (save slot)
-        s_s9 += b"\xb5\x00"                                 # CMP 0, a1 (bank_ptr)
-        b_s9_fb1 = len(s_s9); s_s9 += b"\xc8\x00"           # BEQ s9_fb
-        s_s9 += b"\xfa\x21\xfc\x3f"                         # MOV (16380, a1), a0 (chunk2)
-        s_s9 += b"\xb0\x00"                                 # CMP 0, a0
-        b_s9_fb2 = len(s_s9); s_s9 += b"\xc8\x00"           # BEQ s9_fb
-        s_s9 += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60"  # a0 = &NAMES[slot]
-        s_s9 += b"\xf0\x40\xa0\x00"                         # MOVBU (a0), d0; CMP 0, d0
-        b_s9_fb3 = len(s_s9); s_s9 += b"\xc8\x00"           # BEQ s9_fb (empty row)
-        s_s9 += b"\x88"                                     # MOV d2, d0 (slot)
-        s_s9 += alloc_b3.call(len(s_s9), va_card_draw, 0x00, 0x00)
-        b_s9_ret3 = len(s_s9); s_s9 += b"\xca\x00"          # BRA s9_ret
-        s9_fb = len(s_s9)
-        s_s9 += b"\x88"                                     # MOV d2, d0 (slot)
-        s_s9 += alloc_b3.call(len(s_s9), va_card_fb_name, 0x00, 0x00)
-        s_s9 += alloc_b3.call(len(s_s9), va_card_draw, 0x00, 0x00)
-        b_s9_ret4 = len(s_s9); s_s9 += b"\xca\x00"          # BRA s9_ret
-        store_off = len(s_s9)
-        s_s9 += b"\xf8\x54\x1c"                             # MOVBU d1, (28, a0) (OFF!)
-        s_s9 += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
-        s_s9 += b"\x80\xff\xfa\xe0\xff\x00"                 # d0 = 0xFF (OFF)
-        s_s9 += alloc_b3.call(len(s_s9), va_card_draw, 0x00, 0x00)
         s9_ret = len(s_s9)
         s_s9 += b"\xdf\xc0\x0c"                             # RET [d2, d3], 12
         for b_i, tgt, tag in [(b_s9_ret1, s9_ret_early, "s9/ret_early"), (b_s9_nobank, s9_builtin, "s9/nobank"),
                               (b_s9_zero, s9_builtin, "s9/zero"), (b_s9_ok, s9_count_ok, "s9/ok"),
                               (b_s9_br, s9_count_ok, "s9/br"), (b_s9_cur_on, cur_on, "s9/cur_on"),
                               (b_s9_add, do_add, "s9/do_add"), (b_s9_ge0, chk_hi, "s9/chk_hi"),
-                              (b_s9_wr, write_state, "s9/wr1"), (b_s9_wr2, write_state, "s9/wr2"),
-                              (b_s9_off, store_off, "s9/store_off"), (b_s9_fb1, s9_fb, "s9/fb1"),
-                              (b_s9_fb2, s9_fb, "s9/fb2"), (b_s9_fb3, s9_fb, "s9/fb3"),
-                              (b_s9_ret3, s9_ret, "s9/ret3"), (b_s9_ret4, s9_ret, "s9/ret4")]:
+                              (b_s9_wr, write_state, "s9/wr1"), (b_s9_wr2, write_state, "s9/wr2")]:
             s_s9[b_i + 1] = rel8(b_i, tgt, tag)
         va_step9 = alloc_b3.take("step9", s_s9)
 
@@ -983,6 +978,20 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         for b_t, tgt, tag in [(b_ttl_0, ttl_done, "of/ttl0"), (b_ttl_w, ttl_wedge, "of/ttlw"),
                               (b_ttl_1, ttl_done, "of/ttl1")]:
             s_of[b_t + 1] = rel8(b_t, tgt, tag)
+        # D-pad debounce expiry.  va_dpad arms (124, a0) on a Left/Right Down and the Key Up
+        # hook clears it, but Olympus drops that Up whenever the key is released inside the LUT
+        # UI (our stub swallows the event), right after an OK/S1 confirm, or for a
+        # shortcut-assigned function key.  A latch that never clears makes every later Down look
+        # like a duplicate of the same press, which is exactly the "the D-pad only ever reaches
+        # the first look, I have to use the dial" report.  Counting it down here means a lost Up
+        # heals a few frames later instead of wedging the D-pad until the camera is power-cycled.
+        s_of += bytes([0xf8, 0x44, DPAD_HELD_OFF])          # MOVBU (124, a0), d1
+        s_of += b"\xa5\x00"                                 # CMP 0, d1
+        b_dp_0 = len(s_of); s_of += b"\xc8\x00"             # BEQ dp_held_0
+        s_of += b"\x29\xff"                                 # ADD -1, d1
+        s_of += bytes([0xf8, 0x54, DPAD_HELD_OFF])          # MOVBU d1, (124, a0)
+        dp_held_0 = len(s_of)
+        s_of[b_dp_0 + 1] = rel8(b_dp_0, dp_held_0, "of/dp0")
         s_of += b"\xf8\x40\x1c"                             # MOVBU (28, a0), d0
         s_of += b"\xf8\xec\x40"                             # BTST 0x40, d0 (lut_overlay_active?)
         b_of_d3 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done_near
