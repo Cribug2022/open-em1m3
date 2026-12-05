@@ -195,7 +195,106 @@ def _derive_slot_labels(quasi_cfg):
     return labels
 
 
-def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
+def rel8(branch_idx, target_idx, tag):
+    """Encode a signed 8-bit PC-relative branch displacement, refusing out-of-range targets."""
+    d = target_idx - branch_idx
+    check(-128 <= d <= 127, f"{tag}: branch displacement {d} out of s8 range")
+    return d & 0xFF
+
+
+class CaveAllocator:
+    """Contiguous, self-auditing allocator for the firmware's free 0xFF code caves.
+
+    Every placement is validated three ways *before* a single byte is written:
+      1. the target range is entirely free (0xFF) in the image as it currently stands,
+      2. it does not overlap any range this allocator already placed,
+      3. it stays inside the declared region limit.
+    The whole region is pre-checked once at construction so a dirty cave fails loudly and
+    early instead of silently corrupting live firmware code.
+    """
+
+    def __init__(self, img, name, start_va, end_va):
+        self.img = img
+        self.name = name
+        self.start = start_va
+        self.end = end_va
+        self.cursor = start_va
+        self.placed = []
+        self.branches = []          # (pc_va, target_va, tag) for every emitted CALL / JMP
+        off = start_va - BASE
+        n = end_va - start_va
+        check(0 <= off and off + n <= len(img), f"{name}: region 0x{start_va:08x}..0x{end_va:08x} outside image")
+        check(all(b == 0xFF for b in img[off:off + n]),
+              f"{name}: region 0x{start_va:08x}..0x{end_va:08x} is not free 0xFF")
+
+    def next_va(self, align=4):
+        """VA the next `take()` will use.  MUST be used (never `self.cursor`) as the PC base
+        when emitting CALL / JMP inside a stub that has not been placed yet — `take()` aligns
+        the cursor upwards, so `self.cursor` can be up to 3 bytes below the real stub base."""
+        return (self.cursor + align - 1) & ~(align - 1)
+
+    def call(self, off, target, regs=0x00, frame=0x00, tag=""):
+        pc = self.next_va() + off
+        self.branches.append((pc, target, tag or f"call 0x{target:08x}"))
+        return _call32(pc, target, regs, frame)
+
+    def jmp(self, off, target, tag=""):
+        pc = self.next_va() + off
+        self.branches.append((pc, target, tag or f"jmp 0x{target:08x}"))
+        return _jmp32(pc, target)
+
+    def take(self, tag, data, align=4):
+        va = self.next_va(align)
+        n = len(data)
+        check(va + n <= self.end,
+              f"{self.name}/{tag}: 0x{va:08x}+{n} exceeds region end 0x{self.end:08x}")
+        off = va - BASE
+        check(0 <= off and off + n <= len(self.img), f"{self.name}/{tag}: outside image")
+        check(all(b == 0xFF for b in self.img[off:off + n]),
+              f"{self.name}/{tag}: 0x{va:08x}..0x{va + n:08x} is not free 0xFF")
+        for o_va, o_len, o_tag in self.placed:
+            check(va + n <= o_va or o_va + o_len <= va,
+                  f"{self.name}/{tag} @ 0x{va:08x}+{n} overlaps {o_tag} @ 0x{o_va:08x}+{o_len}")
+        self.img[off:off + n] = data
+        self.placed.append((va, n, tag))
+        self.cursor = va + n
+        return va
+
+    def verify(self):
+        """Re-read every recorded CALL / JMP straight out of the image and prove it lands on
+        its intended target.  This catches PC-base mistakes (unaligned cursor, wrong stub base)
+        that are otherwise invisible until the firmware is on real hardware."""
+        for pc, target, tag in self.branches:
+            off = pc - BASE
+            check(0 <= off and off + 5 <= len(self.img), f"{self.name}: branch @ 0x{pc:08x} outside image")
+            op = self.img[off]
+            check(op in (0xdd, 0xdc),
+                  f"{self.name}: branch @ 0x{pc:08x} ({tag}) has opcode 0x{op:02x}, expected dd/dc")
+            imm = struct.unpack_from("<i", self.img, off + 1)[0]
+            got = (pc + imm) & 0xFFFFFFFF
+            check(got == target,
+                  f"{self.name}: branch @ 0x{pc:08x} ({tag}) resolves to 0x{got:08x}, expected 0x{target:08x}")
+        return len(self.branches)
+
+    def remaining(self):
+        return self.end - self.cursor
+
+    def summary(self):
+        return ", ".join(f"{t}@0x{v:08x}+{n}" for v, n, t in self.placed)
+
+
+def _derive_card_names(quasi_cfg):
+    """8 ASCII display names for the NOVA card's built-in fallback table (SD bank absent)."""
+    defaults = [spec[1] for spec in CURATED_FILM_SPEC]
+    profiles = quasi_cfg.get("profiles") or []
+    names = []
+    for i in range(8):
+        title = str(profiles[i].get("name", "")).strip() if i < len(profiles) else ""
+        names.append(title or defaults[i])
+    return names
+
+
+def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, nova_card=False, log=print):
     """Apply Quasi LUT UX & dynamic SD-name enhancements (strict-audited in om-emu):
       1. Fix H1 left-tab preview blank row (sibling 0x13ce descriptors 0x611b3aac & 0x6120b17c).
       2. Full film names in H1 menu ('1. Classic Chrome'..'8. CineStill 800T').
@@ -204,13 +303,22 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
          with built-in fallback ('1:CC'..'8:80T') if empty.
       4. Keep 100% stock hardware-proven button logic (short-press = ON/OFF, hold + dial = prev/next)
          AND add hold + D-pad Left/Right (0x01000012 / 0x01000016) prev/next switching!
+
+    Every stub is placed through a CaveAllocator, so free-space, overlap and region-limit
+    violations are hard build errors instead of silent firmware corruption.
     """
     DPAD_HELD_OFF = 124       # 0x7c: 1B debounce flag inside 16KB uncached QSC4 RAM (0xa1xxxxxx)
     PREV_LUT_OFF = 125        # 0x7d: 1B saved prev_lut_idx (ON/OFF + slot) on Toggle open
     LUT_KEY_HELD_OFF = 126    # 0x7e: 1B edge-latch for LUT key Down/Up (Olympus dispatches key 6x!)
     OK_SWALLOW_OFF = 127      # 0x7f: 1B latch so all 6 OK:down hits are swallowed without opening SCP
     HUD_BUF_OFF = 128         # 0x80: 12B UTF-16LE dynamic HUD buffer inside uncached QSC4 RAM
-    TOGGLE_COOLDOWN_OFF = 144 # 0x90: 1B anti-bounce / anti-async-reentry cooldown (in OSD1 flips)
+    TOGGLE_COOLDOWN_OFF = 144 # 0x90: 1B anti-bounce cooldown, counted down once per OSD1 flip
+    # Cooldown armed on Key-Up. It is measured in OSD1 flips, NOT milliseconds, so its real
+    # duration is display-rate dependent: 12 flips is ~0.2 s at 60 fps and ~3 s on the (slow)
+    # JS emulator. 30 flips was ~8 s in the emulator, which locked the LUT key out for far
+    # too long; 12 still debounces a 5-20 ms physical bounce with a wide margin.
+    TOGGLE_COOLDOWN_ARMED = 12
+    BUILTIN_LUT_COUNT = 8     # used whenever the SD QLU40.BIN bank is absent / empty / corrupt
 
     # --- 1. Fix H1 left-tab preview blank row (sibling 0x13ce H1 group descriptors) ---
     sibling_h1 = [
@@ -225,13 +333,10 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         img[off:off + len(new_b)] = new_b
     log("  [UX] H1 left-tab preview fixed (patched sibling 0x13ce descriptors 0x611b3aac & 0x6120b17c)")
 
-    # --- Verify free string cave (0x60247220..0x60247400) and code cave (0x607f1b00..0x607f1d00) ---
+    # --- Verify free string cave (0x60247220..0x60247400) ---
     str_cave_off = 0x60247220 - BASE
     check(all(b == 0xFF for b in img[str_cave_off:str_cave_off + 0x1e0]),
           "String cave 0x60247220..0x60247400 is not free 0xFF")
-    code_cave_off = 0x607f1b00 - BASE
-    check(all(b == 0xFF for b in img[code_cave_off:code_cave_off + 0x200]),
-          "PRE_BLOB_A code cave 0x607f1b00..0x607f1d00 is not free 0xFF")
 
     labels = _derive_slot_labels(quasi_cfg)
 
@@ -257,36 +362,43 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         str_va = hud_str_base + idx * 16
         img[str_va - BASE:str_va - BASE + len(enc)] = enc
 
-    # --- 4. Assemble clean stubs in PRE_BLOB_A (0x607f1b00..0x607f1d00) ---
-    def place_stub(va, data, max_len):
-        check(len(data) <= max_len, f"Stub @ 0x{va:08x} size {len(data)} > {max_len}")
-        img[va - BASE:va - BASE + len(data)] = data
+    # --- 4a. NOVA OSD1 LUT Switcher Card payload (Bank 1, loaded by loader_bank1 at boot) ---
+    #     Placed FIRST because every Bank 3 / Bank 1 stub below calls into it.
+    va_card_draw = None
+    va_card_clear = None
+    va_card_draw_buf = None
+    va_card_fb_name = None
+    if nova_card:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import nova_lut_card
+        card_names = _derive_card_names(quasi_cfg)
+        (card_payload, va_card_draw, va_card_clear, va_card_draw_buf,
+         va_card_fb_name) = nova_lut_card.assemble_nova_lut_card(alloc_card.start, card_names)
+        va_card_base = alloc_card.take("nova_card", card_payload, align=4)
+        check(va_card_base == alloc_card.start,
+              f"NOVA card payload must start at 0x{alloc_card.start:08x} (got 0x{va_card_base:08x})")
+        log(f"  [NOVA-CARD] OSD1 LUT Switcher Card @ Bank1 0x{va_card_base:08x} ({len(card_payload)}B, "
+            f"draw=0x{va_card_draw:08x}, draw_buf=0x{va_card_draw_buf:08x}, "
+            f"clear=0x{va_card_clear:08x}, fb_name=0x{va_card_fb_name:08x})")
+        log(f"  [NOVA-CARD] built-in fallback names: {', '.join(card_names)}")
 
-    # (a) dpad_lr_hook @ 0x607f1b00 (hooked at 0x613a03d6 when lut_overlay_active / key-held bit6 == 1)
+    # --- 4b. Bank 3 stubs, allocated contiguously inside 0x607f1b00..0x607f2000 ---
+    #     Order matters: va_hrst_hide_only has no NOVA dependencies and is jumped to by
+    #     both va_hset and va_hrst, so it must be emitted first.
+    va_hrst_hide_only = None
+    if nova_card and va_card_draw is not None:
+        s_ho = bytearray()
+        s_ho += b"\x80\x19\xfa\x73\x80\x00\x00\x9c"         # MOV 25,d0; MOVHU d0,(128,a3); CLR d0; MOV a3,a0
+        s_ho += alloc_b3.call(len(s_ho), 0x60ead618, 0xE0, 0x10)
+        s_ho += alloc_b3.jmp(len(s_ho), 0x616407ee)
+        va_hrst_hide_only = alloc_b3.take("hrst_hide", s_ho)
+
+    # (a) dpad_lr_hook (hooked at 0x613a03d6 when lut_overlay_active / key-held bit6 == 1)
     #     d3 = raw key:
     #       0x01000012=LeftDn, 0x01000013=LeftUp, 0x01000016=RightDn, 0x01000017=RightUp -> step LUT & swallow!
     #       Other keys (MENU 0x0100001E, PLAY 0x01000022, Mode Dial 0x01000006, etc.):
     #         clear lut_overlay_active + clear OSD1 card + pass through to 0x613a03dc!
-    #     (Note: OK key 0x02000004/0x02010004 and S1/S2 0x02000100/01 are handled atomically in va_s1_pass @ 0x600467f3!)
-    va_card_draw = None
-    va_card_clear = None
-    va_card_draw_buf = None
-    if nova_card:
-        sys.path.insert(0, str(ROOT / "tools"))
-        import nova_lut_card
-        # Place NOVA OSD1 LUT Switcher Card inside REAL-HARDWARE-PROVEN Bank 1 (0x60247500..0x60248f00),
-        # loaded cleanly by loader_bank1 (0x60046584 -> 0x60249100)! Never put code past Bank 3 0x607f2000!
-        card_va = 0x60247500
-        card_payload, va_card_draw, va_card_clear, va_card_draw_buf = nova_lut_card.assemble_nova_lut_card(card_va)
-        c_off = card_va - BASE
-        check(card_va + len(card_payload) <= 0x60248f00,
-              f"NOVA card payload ({len(card_payload)}B) exceeds Bank 1 0x60248f00 limit")
-        check(all(b == 0xFF for b in img[c_off:c_off + len(card_payload)]),
-              f"Bank 1 cave 0x{card_va:08x}..0x{card_va+len(card_payload):08x} not free 0xFF")
-        img[c_off:c_off + len(card_payload)] = card_payload
-        log(f"  [NOVA-CARD] OSD1 LUT Switcher Card @ Bank1 0x{card_va:08x} ({len(card_payload)}B, draw=0x{va_card_draw:08x}, draw_buf=0x{va_card_draw_buf:08x}, clear=0x{va_card_clear:08x})")
-
-    va_dpad = 0x607f1b00
+    #     (Note: OK key 0x02000004/0x02010004 and S1/S2 0x02000100/01 are handled atomically in va_s1_pass!)
     s_dp = bytearray()
     s_dp += b"\xfc\xcb\x12\x00\x00\x01"                     # CMP 0x01000012, d3 (Left Down?)
     b_ldn = len(s_dp); s_dp += b"\xc8\x00"                  # BEQ is_left_dn
@@ -299,19 +411,19 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     if nova_card and va_card_clear is not None:
         # In Toggle Mode, NEVER clear bit6 in va_dpad!
         # Real hardware sends idle/key-list events (e.g. 0x01000006) through ui_cave right after key release;
-        # ALL real exit keys (S1, S2, OK, MENU, PLAY, Mode Dial) are handled atomically in va_s1_pass @ 0x600467f3!
-        s_dp += _jmp32(va_dpad + len(s_dp), 0x613a03dc)
+        # ALL real exit keys (S1, S2, OK, MENU, PLAY, Mode Dial) are handled atomically in va_s1_pass!
+        s_dp += alloc_b3.jmp(len(s_dp), 0x613a03dc)
     else:
         # Hold mode: any other key clears debounce & bit6/5 and passes through
         s_dp += b"\x00"
         s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])
         s_dp += b"\xf8\xe1\x9f"
         s_dp += b"\xf8\x54\x1c"
-        s_dp += _jmp32(va_dpad + len(s_dp), 0x613a03dc)
+        s_dp += alloc_b3.jmp(len(s_dp), 0x613a03dc)
     is_lr_up = len(s_dp)
     s_dp += b"\x00"                                         # CLR d0
     s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])              # MOVBU d0, (124, a0)
-    s_dp += _jmp32(va_dpad + len(s_dp), 0x613a0467)         # swallow key-up
+    s_dp += alloc_b3.jmp(len(s_dp), 0x613a0467)  # swallow key-up
     is_left_dn = len(s_dp)
     s_dp += bytes([0xf8, 0x40, DPAD_HELD_OFF])              # MOVBU (124, a0), d0
     s_dp += b"\xa0\x00"                                     # CMP 0, d0
@@ -328,144 +440,161 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     s_dp += bytes([0xf8, 0x50, DPAD_HELD_OFF])              # MOVBU d0, (124, a0)
     # d0 is already +1 (next LUT)!
     do_step = len(s_dp)
-    s_dp += _call32(va_dpad + len(s_dp), 0x613a0470, 0xC0, 0x0C)  # CALL dial_step [d2,d3], 12
-    s_dp += _call32(va_dpad + len(s_dp), 0x60801c78, 0x00, 0x00)  # reload a0 = QSC4
+    s_dp += alloc_b3.call(len(s_dp), 0x613a0470, 0xC0, 0x0C)  # CALL dial_step [d2,d3], 12
+    s_dp += alloc_b3.call(len(s_dp), 0x60801c78, 0x00, 0x00)  # reload a0 = QSC4
     s_dp += b"\xb0\x00"                                     # CMP 0, a0
     b_sw3 = len(s_dp); s_dp += b"\xc8\x00"                  # BEQ swallow
     s_dp += b"\xf8\x44\x1d"                                 # MOVBU (29, a0), d1
     s_dp += b"\xf8\xe5\x01"                                 # OR 1, d1 (redraw HUD)
     s_dp += b"\xf8\x54\x1d"                                 # MOVBU d1, (29, a0)
     swallow = len(s_dp)
-    s_dp += _jmp32(va_dpad + len(s_dp), 0x613a0467)         # swallow key (no AF move!)
-    for b_idx, tgt in [(b_ldn, is_left_dn), (b_rdn, is_right_dn), (b_lup, is_lr_up), (b_rup, is_lr_up),
-                       (b_sw1, swallow), (b_go, do_step), (b_sw2, swallow), (b_sw3, swallow)]:
-        check(0 < tgt - b_idx < 127, f"dpad branch overflow: {tgt - b_idx}")
-        s_dp[b_idx + 1] = (tgt - b_idx) & 0xFF
-    place_stub(va_dpad, s_dp, 0x100)
+    s_dp += alloc_b3.jmp(len(s_dp), 0x613a0467)  # swallow key (no AF move!)
+    for b_idx, tgt, tag in [(b_ldn, is_left_dn, "dpad/left_dn"), (b_rdn, is_right_dn, "dpad/right_dn"),
+                            (b_lup, is_lr_up, "dpad/lr_up1"), (b_rup, is_lr_up, "dpad/lr_up2"),
+                            (b_sw1, swallow, "dpad/sw1"), (b_go, do_step, "dpad/do_step"),
+                            (b_sw2, swallow, "dpad/sw2"), (b_sw3, swallow, "dpad/sw3")]:
+        s_dp[b_idx + 1] = rel8(b_idx, tgt, tag)
+    va_dpad = alloc_b3.take("dpad", s_dp)
 
-    # (b) hud_set_dynamic @ 0x607f1c00 (reads live ASCII name from SD QLU40.BIN chunk2+10400+slot*20 -> UTF-16LE @ a2+128)
+    # (b) hud_set_dynamic (reads live ASCII name from SD QLU40.BIN chunk2+10400+slot*20)
     #     Preserves d3 (HUD width!), a2 (QSC4), a3 (widget); writes UTF-16LE ptr to (12, SP).
-    #     When nova_ui=True and LUT key is HELD ((28, a2) & 0x60 != 0), expands width to 440px
-    #     and displays FULL LUT name framed as '-1:CLASSIC-CHROME-' while switching!
-    va_hset = 0x607f1c00
     s_hs = bytearray()
     s_hs += b"\x80\x11"                                     # MOV 17, d0
     s_hs += b"\xfa\x73\x80\x00"                             # MOVHU d0, (128, a3) (fid=17)
-    s_hs += b"\xf8\x22\x08"                                 # MOV (8, a2), a0 (bank_ptr)
-    s_hs += b"\xfa\x20\xfc\x3f"                             # MOV (16380, a0), a0 (chunk2)
-    s_hs += b"\x88"                                         # MOV d2, d0 (slot 0..7)
-    s_hs += b"\x85\x14"                                     # MOV 20, d1
-    s_hs += b"\xf2\x44"                                     # MUL d1, d0 (slot * 20)
-    s_hs += b"\xfa\xc0\xa0\x28"                             # ADD 10400, d0 (0x28a0 = NAMES offset in chunk2)
-    s_hs += b"\xf1\x60"                                     # ADD d0, a0 (a0 = &NAMES[slot])
-    s_hs += b"\xf0\x40"                                     # MOVBU (a0), d0
-    s_hs += b"\xa0\x00"                                     # CMP 0, d0
-    b_has_name = len(s_hs); s_hs += b"\xc9\x00"             # BNE has_name (skip inline fallback)
-    # Inline fallback when SD NAMES[slot] is empty -> built-in label
-    s_hs += b"\x88"                                         # MOV d2, d0
-    s_hs += b"\xf8\xc0\x04"                                 # ASL 4, d0
-    s_hs += b"\xfc\xdc" + struct.pack("<I", hud_str_base)   # MOV hud_str_base, a0
-    s_hs += b"\xf1\x50"                                     # ADD a0, d0
-    s_hs += b"\x42\x0c"                                     # MOV d0, (12, SP)
-    s_hs += _jmp32(va_hset + len(s_hs), 0x61640776)
-    has_name = len(s_hs)
-    s_hs[b_has_name + 1] = (has_name - b_has_name) & 0xFF
     if nova_card and va_card_draw is not None:
-        # In NOVA card Toggle mode, replace the old 4:RIC corner text completely:
-        #   - lut_overlay_active (bit6) == 1 -> draw NOVA OSD1 Switcher Card & hide old a3 text widget
-        #   - lut_overlay_active (bit6) == 0 -> clear NOVA card & hide old a3 text widget
-        va_hrst = 0x607f1d40
-        va_hrst_hide_only = 0x607f1d80
+        # NOVA card Toggle mode: the card fully replaces the old corner text widget.
+        #   lut_overlay_active (bit6) == 1 -> draw the NOVA card (live SD name, else built-in fallback)
+        #   lut_overlay_active (bit6) == 0 -> clear the NOVA card
+        # Either way the old a3 widget is hidden and control returns via va_hrst_hide_only.
+        # CRITICAL: the card is ALWAYS drawn when bit6 is set, even with no SD bank at all.
         s_hs += b"\xf8\x42\x1c"                             # MOVBU (28, a2), d0
-        s_hs += b"\xf8\xe0\x40"                             # AND 0x40, d0 (lut_overlay_active?)
+        s_hs += b"\xf8\xe0\x40"                             # AND 0x40, d0
         s_hs += b"\xa0\x00"                                 # CMP 0, d0
         b_nc_clr = len(s_hs); s_hs += b"\xc8\x00"           # BEQ do_clear
-        s_hs += b"\x88"                                     # MOV d2, d0 (slot 0..7; a0 = &NAMES[slot])
-        s_hs += _call32(va_hset + len(s_hs), va_card_draw, 0x00, 0x00)
-        s_hs += _jmp32(va_hset + len(s_hs), va_hrst_hide_only)
+        s_hs += b"\x88"                                     # MOV d2, d0 (slot 0..7)
+        s_hs += alloc_b3.call(len(s_hs), va_card_fb_name, 0x00, 0x00)  # a0 = fallback name
+        s_hs += b"\xf8\x26\x08"                             # MOV (8, a2), a1 (bank_ptr)
+        s_hs += b"\xb5\x00"                                 # CMP 0, a1
+        b_hs_n1 = len(s_hs); s_hs += b"\xc8\x00"            # BEQ do_draw
+        s_hs += b"\xfa\x25\xfc\x3f"                         # MOV (16380, a1), a1 (chunk2)
+        s_hs += b"\xb5\x00"                                 # CMP 0, a1
+        b_hs_n2 = len(s_hs); s_hs += b"\xc8\x00"            # BEQ do_draw
+        s_hs += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x61"  # a1 = &NAMES[slot]
+        s_hs += b"\xf0\x45"                                 # MOVBU (a1), d1
+        s_hs += b"\xa5\x00"                                 # CMP 0, d1
+        b_hs_n3 = len(s_hs); s_hs += b"\xc8\x00"            # BEQ do_draw (empty row -> fallback)
+        s_hs += b"\x94"                                     # MOV a1, a0 (real SD name)
+        do_draw = len(s_hs)
+        s_hs += b"\x88"                                     # MOV d2, d0 (slot)
+        s_hs += alloc_b3.call(len(s_hs), va_card_draw, 0x00, 0x00)
+        s_hs += alloc_b3.jmp(len(s_hs), va_hrst_hide_only)
         do_clear = len(s_hs)
-        s_hs[b_nc_clr + 1] = (do_clear - b_nc_clr) & 0xFF
-        s_hs += _call32(va_hset + len(s_hs), va_card_clear, 0x00, 0x00)
-        s_hs += _jmp32(va_hset + len(s_hs), va_hrst_hide_only)
-    # Prepare destination buffer a1 = a2 + 128 (12B in uncached QSC4 RAM)
-    s_hs += b"\x99"                                         # MOV a2, a1
-    s_hs += b"\xfa\xd1" + struct.pack("<H", HUD_BUF_OFF)    # ADD 128, a1
-    # Check if name starts with explicit '-' (e.g. "-6GD-") OR has ':' at [1] (e.g. "6:GLD") -> copy up to 5 verbatim!
-    s_hs += b"\xf0\x40"                                     # MOVBU (a0), d0
-    s_hs += b"\xa0\x2d"                                     # CMP '-', d0
-    b_v1 = len(s_hs); s_hs += b"\xc8\x00"                   # BEQ verbatim_5
-    s_hs += b"\xf8\x40\x01"                                 # MOVBU (1, a0), d0
-    s_hs += b"\xa0\x3a"                                     # CMP ':', d0
-    b_auto = len(s_hs); s_hs += b"\xc9\x00"                 # BNE auto_prefix
-    verbatim_5 = len(s_hs)
-    s_hs += b"\x85\x05"                                     # MOV 5, d1 (max 5 chars)
-    b_lp0 = len(s_hs); s_hs += b"\xca\x00"                  # BRA copy_loop
-    auto_prefix = len(s_hs)
-    # Clean HUD format: ('1' + d2) + ':' + up to 3 valid fid=17 chars (e.g. 1:CLA, 6:GOL)
-    s_hs += b"\x88"                                         # MOV d2, d0
-    s_hs += b"\x28\x31"                                     # ADD '1', d0
-    s_hs += b"\xf0\x71"                                     # MOVHU d0, (a1)
-    s_hs += b"\x21\x02"                                     # ADD 2, a1
-    s_hs += b"\x80\x3a"                                     # MOV ':', d0
-    s_hs += b"\xf0\x71"                                     # MOVHU d0, (a1)
-    s_hs += b"\x21\x02"                                     # ADD 2, a1
-    s_hs += b"\x85\x03"                                     # MOV 3, d1 (max 3 more chars)
-    copy_loop = len(s_hs)
-    s_hs += b"\xa5\x00"                                     # CMP 0, d1
-    b_dn1 = len(s_hs); s_hs += b"\xc8\x00"                  # BEQ finish_buf
-    s_hs += b"\xf0\x40"                                     # MOVBU (a0), d0
-    s_hs += b"\xa0\x00"                                     # CMP 0, d0
-    b_dn2 = len(s_hs); s_hs += b"\xc8\x00"                  # BEQ finish_buf
-    s_hs += b"\x20\x01"                                     # ADD 1, a0
-    # Uppercase 'a'..'z' (0x61..0x7a) -> 'A'..'Z'
-    s_hs += b"\xa0\x61"                                     # CMP 'a', d0
-    b_chk = len(s_hs); s_hs += b"\xc0\x00"                  # BLT check_valid
-    s_hs += b"\xa0\x7a"                                     # CMP 'z', d0
-    b_sk1 = len(s_hs); s_hs += b"\xc1\x00"                  # BGT copy_loop (skip > 'z')
-    s_hs += b"\x28\xe0"                                     # ADD -32, d0 (to upper)
-    check_valid = len(s_hs)
-    s_hs += b"\xa0\x2d"                                     # CMP '-', d0
-    b_ok1 = len(s_hs); s_hs += b"\xc8\x00"                  # BEQ emit_ch
-    s_hs += b"\xa0\x30"                                     # CMP '0', d0
-    b_sk2 = len(s_hs); s_hs += b"\xc0\x00"                  # BLT copy_loop
-    s_hs += b"\xa0\x3a"                                     # CMP ':', d0 ('0'..'9' and ':')
-    b_ok2 = len(s_hs); s_hs += b"\xc3\x00"                  # BLE emit_ch
-    s_hs += b"\xa0\x41"                                     # CMP 'A', d0
-    b_sk3 = len(s_hs); s_hs += b"\xc0\x00"                  # BLT copy_loop
-    s_hs += b"\xa0\x5a"                                     # CMP 'Z', d0
-    b_sk4 = len(s_hs); s_hs += b"\xc1\x00"                  # BGT copy_loop
-    emit_ch = len(s_hs)
-    s_hs += b"\xf0\x71"                                     # MOVHU d0, (a1)
-    s_hs += b"\x21\x02"                                     # ADD 2, a1
-    s_hs += b"\x29\xff"                                     # ADD -1, d1
-    s_hs += bytes([0xca, (copy_loop - len(s_hs)) & 0xFF])   # BRA copy_loop
-    finish_buf = len(s_hs)
-    s_hs += b"\x00"                                         # CLR d0
-    s_hs += b"\xf0\x71"                                     # MOVHU d0, (a1) (NUL terminate)
-    s_hs += b"\xf1\xd8"                                     # MOV a2, d0
-    s_hs += b"\xfa\xc0" + struct.pack("<H", HUD_BUF_OFF)    # ADD 128, d0
-    s_hs += b"\x42\x0c"                                     # MOV d0, (12, SP)
-    s_hs += _jmp32(va_hset + len(s_hs), 0x61640776)
-    s_hs[b_v1 + 1] = (verbatim_5 - b_v1) & 0xFF
-    s_hs[b_auto + 1] = (auto_prefix - b_auto) & 0xFF
-    s_hs[b_lp0 + 1] = (copy_loop - b_lp0) & 0xFF
-    s_hs[b_dn1 + 1] = (finish_buf - b_dn1) & 0xFF
-    s_hs[b_dn2 + 1] = (finish_buf - b_dn2) & 0xFF
-    s_hs[b_chk + 1] = (check_valid - b_chk) & 0xFF
-    s_hs[b_sk1 + 1] = (copy_loop - b_sk1) & 0xFF
-    s_hs[b_ok1 + 1] = (emit_ch - b_ok1) & 0xFF
-    s_hs[b_sk2 + 1] = (copy_loop - b_sk2) & 0xFF
-    s_hs[b_ok2 + 1] = (emit_ch - b_ok2) & 0xFF
-    s_hs[b_sk3 + 1] = (copy_loop - b_sk3) & 0xFF
-    s_hs[b_sk4 + 1] = (copy_loop - b_sk4) & 0xFF
-    place_stub(va_hset, s_hs, 0x140 if nova_card else 0xe0)
+        s_hs += alloc_b3.call(len(s_hs), va_card_clear, 0x00, 0x00)
+        s_hs += alloc_b3.jmp(len(s_hs), va_hrst_hide_only)
+        for b_i, tgt, tag in [(b_nc_clr, do_clear, "hset/clear"), (b_hs_n1, do_draw, "hset/bank"),
+                              (b_hs_n2, do_draw, "hset/chunk2"), (b_hs_n3, do_draw, "hset/empty")]:
+            s_hs[b_i + 1] = rel8(b_i, tgt, tag)
+    else:
+        # Stock HUD path, now guarded so a missing SD bank can never dereference 0x00000008 / 0x00003FFC.
+        s_hs += b"\xf8\x22\x08"                             # MOV (8, a2), a0 (bank_ptr)
+        s_hs += b"\xb0\x00"                                 # CMP 0, a0
+        b_hs_nb = len(s_hs); s_hs += b"\xc8\x00"            # BEQ no_bank
+        s_hs += b"\xfa\x20\xfc\x3f"                         # MOV (16380, a0), a0 (chunk2)
+        s_hs += b"\xb0\x00"                                 # CMP 0, a0
+        b_hs_nc = len(s_hs); s_hs += b"\xc8\x00"            # BEQ no_bank
+        s_hs += b"\x88"                                     # MOV d2, d0 (slot 0..7)
+        s_hs += b"\x85\x14"                                 # MOV 20, d1
+        s_hs += b"\xf2\x44"                                 # MUL d1, d0 (slot * 20)
+        s_hs += b"\xfa\xc0\xa0\x28"                         # ADD 10400, d0 (0x28a0 = NAMES offset in chunk2)
+        s_hs += b"\xf1\x60"                                 # ADD d0, a0 (a0 = &NAMES[slot])
+        s_hs += b"\xf0\x40"                                 # MOVBU (a0), d0
+        s_hs += b"\xa0\x00"                                 # CMP 0, d0
+        b_has_name = len(s_hs); s_hs += b"\xc9\x00"         # BNE has_name
+        no_bank = len(s_hs)
+        # Inline fallback when SD NAMES[slot] is empty / bank missing -> built-in label
+        s_hs += b"\x88"                                     # MOV d2, d0
+        s_hs += b"\xf8\xc0\x04"                             # ASL 4, d0
+        s_hs += b"\xfc\xdc" + struct.pack("<I", hud_str_base)  # MOV hud_str_base, a0
+        s_hs += b"\xf1\x50"                                 # ADD a0, d0
+        s_hs += b"\x42\x0c"                                 # MOV d0, (12, SP)
+        s_hs += alloc_b3.jmp(len(s_hs), 0x61640776)
+        has_name = len(s_hs)
+        for b_i, tgt, tag in [(b_hs_nb, no_bank, "hset/no_bank1"), (b_hs_nc, no_bank, "hset/no_bank2"),
+                              (b_has_name, has_name, "hset/has_name")]:
+            s_hs[b_i + 1] = rel8(b_i, tgt, tag)
+        # Prepare destination buffer a1 = a2 + 128 (12B in uncached QSC4 RAM)
+        s_hs += b"\x99"                                     # MOV a2, a1
+        s_hs += b"\xfa\xd1" + struct.pack("<H", HUD_BUF_OFF)  # ADD 128, a1
+        # Check if name starts with explicit '-' (e.g. "-6GD-") OR has ':' at [1] (e.g. "6:GLD") -> copy up to 5 verbatim!
+        s_hs += b"\xf0\x40"                                 # MOVBU (a0), d0
+        s_hs += b"\xa0\x2d"                                 # CMP '-', d0
+        b_v1 = len(s_hs); s_hs += b"\xc8\x00"               # BEQ verbatim_5
+        s_hs += b"\xf8\x40\x01"                             # MOVBU (1, a0), d0
+        s_hs += b"\xa0\x3a"                                 # CMP ':', d0
+        b_auto = len(s_hs); s_hs += b"\xc9\x00"             # BNE auto_prefix
+        verbatim_5 = len(s_hs)
+        s_hs += b"\x85\x05"                                 # MOV 5, d1 (max 5 chars)
+        b_lp0 = len(s_hs); s_hs += b"\xca\x00"              # BRA copy_loop
+        auto_prefix = len(s_hs)
+        # Clean HUD format: ('1' + d2) + ':' + up to 3 valid fid=17 chars (e.g. 1:CLA, 6:GOL)
+        s_hs += b"\x88"                                     # MOV d2, d0
+        s_hs += b"\x28\x31"                                 # ADD '1', d0
+        s_hs += b"\xf0\x71"                                 # MOVHU d0, (a1)
+        s_hs += b"\x21\x02"                                 # ADD 2, a1
+        s_hs += b"\x80\x3a"                                 # MOV ':', d0
+        s_hs += b"\xf0\x71"                                 # MOVHU d0, (a1)
+        s_hs += b"\x21\x02"                                 # ADD 2, a1
+        s_hs += b"\x85\x03"                                 # MOV 3, d1 (max 3 more chars)
+        copy_loop = len(s_hs)
+        s_hs += b"\xa5\x00"                                 # CMP 0, d1
+        b_dn1 = len(s_hs); s_hs += b"\xc8\x00"              # BEQ finish_buf
+        s_hs += b"\xf0\x40"                                 # MOVBU (a0), d0
+        s_hs += b"\xa0\x00"                                 # CMP 0, d0
+        b_dn2 = len(s_hs); s_hs += b"\xc8\x00"              # BEQ finish_buf
+        s_hs += b"\x20\x01"                                 # ADD 1, a0
+        # Uppercase 'a'..'z' (0x61..0x7a) -> 'A'..'Z'
+        s_hs += b"\xa0\x61"                                 # CMP 'a', d0
+        b_chk = len(s_hs); s_hs += b"\xc0\x00"              # BLT check_valid
+        s_hs += b"\xa0\x7a"                                 # CMP 'z', d0
+        b_sk1 = len(s_hs); s_hs += b"\xc1\x00"              # BGT copy_loop (skip > 'z')
+        s_hs += b"\x28\xe0"                                 # ADD -32, d0 (to upper)
+        check_valid = len(s_hs)
+        s_hs += b"\xa0\x2d"                                 # CMP '-', d0
+        b_ok1 = len(s_hs); s_hs += b"\xc8\x00"              # BEQ emit_ch
+        s_hs += b"\xa0\x30"                                 # CMP '0', d0
+        b_sk2 = len(s_hs); s_hs += b"\xc0\x00"              # BLT copy_loop
+        s_hs += b"\xa0\x3a"                                 # CMP ':', d0 ('0'..'9' and ':')
+        b_ok2 = len(s_hs); s_hs += b"\xc3\x00"              # BLE emit_ch
+        s_hs += b"\xa0\x41"                                 # CMP 'A', d0
+        b_sk3 = len(s_hs); s_hs += b"\xc0\x00"              # BLT copy_loop
+        s_hs += b"\xa0\x5a"                                 # CMP 'Z', d0
+        b_sk4 = len(s_hs); s_hs += b"\xc1\x00"              # BGT copy_loop
+        emit_ch = len(s_hs)
+        s_hs += b"\xf0\x71"                                 # MOVHU d0, (a1)
+        s_hs += b"\x21\x02"                                 # ADD 2, a1
+        s_hs += b"\x29\xff"                                 # ADD -1, d1
+        s_hs += bytes([0xca, rel8(len(s_hs), copy_loop, "hset/copy_loop")])  # BRA copy_loop
+        finish_buf = len(s_hs)
+        s_hs += b"\x00"                                     # CLR d0
+        s_hs += b"\xf0\x71"                                 # MOVHU d0, (a1) (NUL terminate)
+        s_hs += b"\xf1\xd8"                                 # MOV a2, d0
+        s_hs += b"\xfa\xc0" + struct.pack("<H", HUD_BUF_OFF)  # ADD 128, d0
+        s_hs += b"\x42\x0c"                                 # MOV d0, (12, SP)
+        s_hs += alloc_b3.jmp(len(s_hs), 0x61640776)
+        for b_i, tgt, tag in [(b_v1, verbatim_5, "hset/verbatim"), (b_auto, auto_prefix, "hset/auto"),
+                              (b_lp0, copy_loop, "hset/lp0"), (b_dn1, finish_buf, "hset/dn1"),
+                              (b_dn2, finish_buf, "hset/dn2"), (b_chk, check_valid, "hset/chk"),
+                              (b_sk1, copy_loop, "hset/sk1"), (b_ok1, emit_ch, "hset/ok1"),
+                              (b_sk2, copy_loop, "hset/sk2"), (b_ok2, emit_ch, "hset/ok2"),
+                              (b_sk3, copy_loop, "hset/sk3"), (b_sk4, copy_loop, "hset/sk4")]:
+            s_hs[b_i + 1] = rel8(b_i, tgt, tag)
+    va_hset = alloc_b3.take("hset", s_hs)
 
-    # (c) hud_rst @ 0x607f1ce0 (or 0x607f1d40 in nova_card)
+    # (c) hud_rst
     #     In nova_card Toggle mode:
     #       - if lut_overlay_active (bit6 of (28, a2)) == 1 -> draw OFF (Stock) gray-badge card!
     #       - else -> clear card!
-    #     va_hrst_hide_only @ 0x607f1d80 hides old a3 widget without touching OSD1 card.
-    va_hrst = 0x607f1d40 if nova_card else 0x607f1ce0
+    #     va_hrst_hide_only hides old a3 widget without touching the OSD1 card.
     s_hr = bytearray()
     if nova_card and va_card_draw is not None:
         s_hr += b"\xf8\x42\x1c\xf8\xe0\x40\xa0\x00"         # MOVBU (28, a2), d0; AND 0x40, d0; CMP 0, d0
@@ -473,58 +602,52 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         # Overlay active while LUT is OFF -> draw gray-badge OFF card (d0 = 0xFF)!
         s_hr += b"\x80\xff"                                 # MOV -1, d0 (slot >= 8 -> OFF!)
         s_hr += b"\xfa\xe0\xff\x00"                         # AND 0xFF, d0 (0x000000FF)
-        s_hr += _call32(va_hrst + len(s_hr), va_card_draw, 0x00, 0x00)
-        s_hr += _jmp32(va_hrst + len(s_hr), 0x607f1d80)
+        s_hr += alloc_b3.call(len(s_hr), va_card_draw, 0x00, 0x00)
+        s_hr += alloc_b3.jmp(len(s_hr), va_hrst_hide_only)
         do_hr_clr = len(s_hr)
-        s_hr[b_hr_clr + 1] = (do_hr_clr - b_hr_clr) & 0xFF
-        s_hr += _call32(va_hrst + len(s_hr), va_card_clear, 0x00, 0x00)
-        s_hr += _jmp32(va_hrst + len(s_hr), 0x607f1d80)
-        place_stub(va_hrst, s_hr, 0x40)
-        # Hide-only entry @ 0x607f1d80
-        va_hrst_hide = 0x607f1d80
-        s_ho = bytearray()
-        s_ho += b"\x80\x19\xfa\x73\x80\x00\x00\x9c"
-        s_ho += _call32(va_hrst_hide + len(s_ho), 0x60ead618, 0xE0, 0x10)
-        s_ho += _jmp32(va_hrst_hide + len(s_ho), 0x616407ee)
-        place_stub(va_hrst_hide, s_ho, 0x30)
+        s_hr += alloc_b3.call(len(s_hr), va_card_clear, 0x00, 0x00)
+        s_hr += alloc_b3.jmp(len(s_hr), va_hrst_hide_only)
+        s_hr[b_hr_clr + 1] = rel8(b_hr_clr, do_hr_clr, "hrst/clear")
     else:
         s_hr += b"\x80\x19"                                 # MOV 25, d0
         s_hr += b"\xfa\x73\x80\x00"                         # MOVHU d0, (128, a3)
         s_hr += b"\x00"                                     # CLR d0
         s_hr += b"\x9c"                                     # MOV a3, a0
-        s_hr += _call32(va_hrst + len(s_hr), 0x60ead618, 0xE0, 0x10)
-        s_hr += _jmp32(va_hrst + len(s_hr), 0x616407ee)
-        place_stub(va_hrst, s_hr, 0x20)
+        s_hr += alloc_b3.call(len(s_hr), 0x60ead618, 0xE0, 0x10)
+        s_hr += alloc_b3.jmp(len(s_hr), 0x616407ee)
+    va_hrst = alloc_b3.take("hrst", s_hr)
 
     # (d) LUMIX S9-style Toggle Mode stubs (only when nova_card=True):
-    #     - va_toggle_key    @ 0x607f1db0 (Bank 3 < 0x607f2000; hooked at 0x613a03f5 LUT Key Down)
-    #     - va_toggle_key_up @ 0x607f1e60 (Bank 3 < 0x607f2000; hooked at 0x613a042d LUT Key Up)
-    #     - va_step9         @ 0x607f1e80 (Bank 3 < 0x607f2000; hooked at 0x613a0470 dial_step 9-state)
-    #     - va_s1_pass       @ 0x60247380 (Bank 1 < 0x602474c0! ALWAYS loaded at early boot; hooked at 0x600467f3!)
-    va_toggle_key = 0x607f1db0
-    va_toggle_key_up = 0x607f1e80
-    va_step9 = 0x607f1eb0
-    va_s1_pass = 0x60247380
+    #     - va_toggle_key    (Bank 3; hooked at 0x613a03f5 LUT Key Down)
+    #     - va_toggle_key_up (Bank 3; hooked at 0x613a042d LUT Key Up)
+    #     - va_step9         (Bank 3; hooked at 0x613a0470 dial_step 9-state)
+    #     - va_s1_pass       (Bank 1; hooked at 0x600467f3, loaded at early boot)
+    #     - va_osd1_flip     (Bank 1; hooked at 0x601a9a24 OSD1 DMA12 commit)
+    va_toggle_key = None
+    va_toggle_key_up = None
+    va_step9 = None
+    va_s1_pass = None
+    va_osd1_flip = None
     if nova_card and va_card_draw is not None:
-        # (d1) va_toggle_key @ 0x607f1db0
+        # (d1) va_toggle_key
         s_tk = bytearray()
-        s_tk += _call32(va_toggle_key + len(s_tk), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+        s_tk += alloc_b3.call(len(s_tk), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
         s_tk += b"\xb0\x00"                                 # CMP 0, a0
         b_have_q = len(s_tk); s_tk += b"\xc9\x00"           # BNE have_qsc4
         # Lazy-load QSC4 + SD QLU40.BIN on first press after boot (matches stock 0x613a0408!)
-        s_tk += _call32(va_toggle_key + len(s_tk), 0x61640599, 0xF0, 0x20)
-        s_tk += _call32(va_toggle_key + len(s_tk), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+        s_tk += alloc_b3.call(len(s_tk), 0x61640599, 0xF0, 0x20)
+        s_tk += alloc_b3.call(len(s_tk), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
         s_tk += b"\xb0\x00"                                 # CMP 0, a0
         s_tk += b"\xc9\x07"                                 # BNE +7 (skip 5B JMP)
-        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
+        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
         have_qsc4 = len(s_tk)
-        s_tk[b_have_q + 1] = (have_qsc4 - b_have_q) & 0xFF
+        s_tk[b_have_q + 1] = rel8(b_have_q, have_qsc4, "tk/have_qsc4")
         # Edge-latch: Olympus dispatches a single key press to ~6 subscribers!
         # Only act on Hit 1 (LUT_KEY_HELD_OFF == 0); swallow hits 2..6 immediately.
         s_tk += bytes([0xf8, 0x40, LUT_KEY_HELD_OFF])       # MOVBU (126, a0), d0
         s_tk += b"\xa0\x00"                                 # CMP 0, d0
         s_tk += b"\xc8\x07"                                 # BEQ +7 (skip 5B JMP)
-        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
+        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
         s_tk += b"\x80\x01" + bytes([0xf8, 0x50, LUT_KEY_HELD_OFF])  # latch = 1
         s_tk += b"\xf8\x40\x1c"                             # MOVBU (28, a0), d0
         s_tk += b"\xf8\xec\x40"                             # BTST 0x40, d0 (already active?)
@@ -534,75 +657,97 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_tk += bytes([0xf8, 0x54, PREV_LUT_OFF])           # MOVBU d1, (125, a0) (prev_lut_idx)
         s_tk += b"\xf8\xe0\xdf\xf8\xe4\x40"                 # AND ~0x20, d0; OR 0x40, d0
         s_tk += b"\xf8\x50\x1c"                             # MOVBU d0, (28, a0)
-        # Lock cooldown at 0xFF while opening key is held; va_toggle_key_up starts 30-flip (~0.5s)
+        # Lock cooldown at 0xFF while opening key is held; va_toggle_key_up starts the
         # post-release countdown so holding the key can NEVER drain the cooldown before release!
         s_tk += b"\x85\xff" + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])  # MOV -1 (0xFF), d1; MOVBU d1, (144, a0)
         s_tk += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1 (HUD redraw)
         # Immediate OSD1 card draw so card appears with 0ms latency!
         s_tk += b"\xf8\xec\x10"                             # BTST 0x10, d0 (LUT ON?)
         b_tk_off = len(s_tk); s_tk += b"\xc8\x00"           # BEQ tk_draw_off
-        # LUT ON -> d0 = slot (0..7), a0 = &NAMES[slot] (preserve callee-saved d2 using a1!)
+        # LUT ON -> d0 = slot (0..7); a0 = live SD name, or the built-in fallback when the
+        # bank is absent / chunk2 is null / the NAMES row is empty.  NEVER fall through to the
+        # OFF card here: showing "OFF (Stock)" right after the user picked LUT N is a state lie.
         s_tk += b"\xf8\xe0\x0f"                             # d0 = slot 0..7
         s_tk += b"\xf1\xe1"                                 # MOV d0, a1 (save slot without clobbering d2!)
         s_tk += b"\xf8\x20\x08\xb0\x00"                     # a0 = bank_ptr; CMP 0, a0
-        b_tk_np1 = len(s_tk); s_tk += b"\xc8\x00"           # BEQ tk_draw_off
+        b_tk_np1 = len(s_tk); s_tk += b"\xc8\x00"           # BEQ tk_fb
         s_tk += b"\xfa\x20\xfc\x3f\xb0\x00"                 # a0 = chunk2; CMP 0, a0
-        b_tk_np2 = len(s_tk); s_tk += b"\xc8\x00"           # BEQ tk_draw_off
-        s_tk += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60" # a0 = &NAMES[slot]
+        b_tk_np2 = len(s_tk); s_tk += b"\xc8\x00"           # BEQ tk_fb
+        s_tk += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60"  # a0 = &NAMES[slot]
+        s_tk += b"\xf0\x40\xa0\x00"                         # MOVBU (a0), d0; CMP 0, d0
+        b_tk_np3 = len(s_tk); s_tk += b"\xc8\x00"           # BEQ tk_fb (empty row)
         s_tk += b"\xf1\xd4"                                 # MOV a1, d0 (restore slot)
-        s_tk += _call32(va_toggle_key + len(s_tk), va_card_draw, 0x00, 0x00)
-        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
+        s_tk += alloc_b3.call(len(s_tk), va_card_draw, 0x00, 0x00)
+        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
+        tk_fb = len(s_tk)
+        s_tk += b"\xf1\xd4"                                 # MOV a1, d0 (slot)
+        s_tk += alloc_b3.call(len(s_tk), va_card_fb_name, 0x00, 0x00)
+        s_tk += alloc_b3.call(len(s_tk), va_card_draw, 0x00, 0x00)
+        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
         tk_draw_off = len(s_tk)
-        for b_o in (b_tk_off, b_tk_np1, b_tk_np2):
-            check(0 < tk_draw_off - b_o < 127, f"tk_off branch overflow: {tk_draw_off - b_o}")
-            s_tk[b_o + 1] = (tk_draw_off - b_o) & 0xFF
         s_tk += b"\x80\xff\xfa\xe0\xff\x00"                 # d0 = 0xFF (OFF)
-        s_tk += _call32(va_toggle_key + len(s_tk), va_card_draw, 0x00, 0x00)
-        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
+        s_tk += alloc_b3.call(len(s_tk), va_card_draw, 0x00, 0x00)
+        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
+        for b_o, tgt, tag in [(b_tk_off, tk_draw_off, "tk/off"), (b_tk_np1, tk_fb, "tk/bank"),
+                              (b_tk_np2, tk_fb, "tk/chunk2"), (b_tk_np3, tk_fb, "tk/empty")]:
+            s_tk[b_o + 1] = rel8(b_o, tgt, tag)
         # --- Active -> Idle (2nd press of LUT key): confirm & clear card (guarded by cooldown!) ---
         tk_close = len(s_tk)
-        check(0 < tk_close - b_tk_close < 127, f"tk_close branch overflow: {tk_close - b_tk_close}")
-        s_tk[b_tk_close + 1] = (tk_close - b_tk_close) & 0xFF
-        # If cooldown != 0 (0xFF held or 1..30 post-release), swallow duplicate/bounced Down!
+        s_tk[b_tk_close + 1] = rel8(b_tk_close, tk_close, "tk/close")
+        # If cooldown != 0 (0xFF held or 1..N post-release), swallow duplicate/bounced Down!
         s_tk += bytes([0xfa, 0x44, TOGGLE_COOLDOWN_OFF, 0x00])  # MOVBU (144, a0), d1
         s_tk += b"\xa5\x00"                                 # CMP 0, d1
         s_tk += b"\xc8\x07"                                 # BEQ +7 (cooldown expired -> close!)
-        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
+        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
         s_tk += b"\xf8\xe0\x9f\xf8\x50\x1c"                 # clear bit6 & bit5
         s_tk += b"\x00" + bytes([0xf8, 0x50, DPAD_HELD_OFF])
         s_tk += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
-        s_tk += _call32(va_toggle_key + len(s_tk), va_card_clear, 0x00, 0x00)
+        s_tk += alloc_b3.call(len(s_tk), va_card_clear, 0x00, 0x00)
         s_tk += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
-        s_tk += _jmp32(va_toggle_key + len(s_tk), 0x613a0467)
-        place_stub(va_toggle_key, s_tk, 0xd0)
+        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
+        va_toggle_key = alloc_b3.take("toggle_key", s_tk)
 
-        # (d1b) va_toggle_key_up @ 0x607f1e70 (clear LUT_KEY_HELD_OFF, arm 30-flip post-release cooldown, swallow!)
+        # (d1b) va_toggle_key_up (clear LUT_KEY_HELD_OFF, arm post-release cooldown, swallow!)
         s_tku = bytearray()
-        s_tku += _call32(va_toggle_key_up + len(s_tku), 0x60801c78, 0x00, 0x00)
+        s_tku += alloc_b3.call(len(s_tku), 0x60801c78, 0x00, 0x00)
         s_tku += b"\xb0\x00"
         b_tku_sw = len(s_tku); s_tku += b"\xc8\x00"
         s_tku += b"\x00" + bytes([0xf8, 0x50, LUT_KEY_HELD_OFF])
-        # If cooldown == 0xFF (end of opening press), arm 30-flip (~0.5s) post-release cooldown!
+        # If cooldown == 0xFF (end of opening press), arm the post-release cooldown!
         s_tku += bytes([0xfa, 0x44, TOGGLE_COOLDOWN_OFF, 0x00])  # MOVBU (144, a0), d1
         s_tku += b"\xfa\xc9\xff\x00"                        # CMP 255, d1
         b_tku_ncd = len(s_tku); s_tku += b"\xc9\x00"        # BNE tku_sw
-        s_tku += b"\x85\x1e" + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])  # MOV 30, d1; MOVBU d1, (144, a0)
+        s_tku += bytes([0x85, TOGGLE_COOLDOWN_ARMED]) + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])
         tku_sw = len(s_tku)
-        s_tku[b_tku_sw + 1] = (tku_sw - b_tku_sw) & 0xFF
-        s_tku[b_tku_ncd + 1] = (tku_sw - b_tku_ncd) & 0xFF
-        s_tku += _jmp32(va_toggle_key_up + len(s_tku), 0x613a0467)
-        place_stub(va_toggle_key_up, s_tku, 0x30)
+        s_tku[b_tku_sw + 1] = rel8(b_tku_sw, tku_sw, "tku/swallow")
+        s_tku[b_tku_ncd + 1] = rel8(b_tku_ncd, tku_sw, "tku/no_cooldown")
+        s_tku += alloc_b3.jmp(len(s_tku), 0x613a0467)
+        va_toggle_key_up = alloc_b3.take("toggle_key_up", s_tku)
 
-        # (d2) va_step9 @ 0x607f1e60 (9-state OFF <-> 1..8 cycle; ABI: d0=delta, RET [d2,d3], 12)
+        # (d2) va_step9 (9-state OFF <-> 1..8 cycle; ABI: d0=delta, RET [d2,d3], 12)
+        #      Every bank_ptr / chunk2 dereference is guarded.  With no SD bank the stub uses
+        #      the built-in 8-slot count and the built-in fallback name instead of reading
+        #      absolute 0x00000024 / 0x00003FFC (which faults on real hardware).
         s_s9 = bytearray()
         s_s9 += b"\x82"                                     # MOV d0, d2 (save delta +1 / -1)
-        s_s9 += _call32(va_step9 + len(s_s9), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+        s_s9 += alloc_b3.call(len(s_s9), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
         s_s9 += b"\xb0\x00"                                 # CMP 0, a0
-        b_s9_ret1 = len(s_s9); s_s9 += b"\xc8\x00"          # BEQ s9_ret
+        b_s9_ret1 = len(s_s9); s_s9 += b"\xc8\x00"          # BEQ s9_ret_early
         s_s9 += b"\xf8\x24\x08"                             # MOV (8, a0), a1 (bank_ptr)
+        s_s9 += b"\xb5\x00"                                 # CMP 0, a1
+        b_s9_nobank = len(s_s9); s_s9 += b"\xc8\x00"        # BEQ s9_builtin
         s_s9 += b"\xf8\x4d\x24"                             # MOVBU (36, a1), d3 (count 1..8)
         s_s9 += b"\xaf\x00"                                 # CMP 0, d3
-        b_s9_ret2 = len(s_s9); s_s9 += b"\xc8\x00"          # BEQ s9_ret
+        b_s9_zero = len(s_s9); s_s9 += b"\xc8\x00"          # BEQ s9_builtin
+        s_s9 += b"\xaf\x08"                                 # CMP 8, d3 (clamp garbage / corrupt bank)
+        b_s9_ok = len(s_s9); s_s9 += b"\xc3\x00"            # BLE s9_count_ok
+        s_s9 += bytes([0x2f, BUILTIN_LUT_COUNT, 0x00])      # MOV 8, d3  (0x2f = MOV imm16,d3!)
+        b_s9_br = len(s_s9); s_s9 += b"\xca\x00"            # BRA s9_count_ok
+        s9_ret_early = len(s_s9)
+        s_s9 += b"\xdf\xc0\x0c"                             # RET [d2, d3], 12
+        s9_builtin = len(s_s9)
+        s_s9 += bytes([0x2f, BUILTIN_LUT_COUNT, 0x00])      # MOV 8, d3
+        s9_count_ok = len(s_s9)
         s_s9 += b"\xf8\x44\x1c"                             # MOVBU (28, a0), d1 (state byte)
         # Clear toggle cooldown as soon as user turns dial / D-pad so 2nd LUT press closes immediately!
         s_s9 += b"\x00" + bytes([0xfa, 0x50, TOGGLE_COOLDOWN_OFF, 0x00])
@@ -612,23 +757,18 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_s9 += b"\x00"                                     # CLR d0 (cur_idx = 0 = OFF)
         b_s9_add = len(s_s9); s_s9 += b"\xca\x00"           # BRA do_add
         cur_on = len(s_s9)
-        s_s9[b_s9_cur_on + 1] = (cur_on - b_s9_cur_on) & 0xFF
         s_s9 += b"\x84\xf8\xe0\x0f\x28\x01"                 # MOV d1, d0; AND 0x0F, d0; ADD 1, d0
         do_add = len(s_s9)
-        s_s9[b_s9_add + 1] = (do_add - b_s9_add) & 0xFF
         s_s9 += b"\xe8"                                     # ADD d2, d0 (new_idx = cur_idx + delta)
         s_s9 += b"\xa0\x00"                                 # CMP 0, d0
         b_s9_ge0 = len(s_s9); s_s9 += b"\xc2\x00"           # BGE chk_hi
         s_s9 += b"\x8c"                                     # MOV d3, d0 (wrap -1 -> count)
         b_s9_wr = len(s_s9); s_s9 += b"\xca\x00"            # BRA write_state
         chk_hi = len(s_s9)
-        s_s9[b_s9_ge0 + 1] = (chk_hi - b_s9_ge0) & 0xFF
         s_s9 += b"\xac"                                     # CMP d3, d0 (d0 - count)
         b_s9_wr2 = len(s_s9); s_s9 += b"\xc3\x00"           # BLE write_state (<= count)
         s_s9 += b"\x00"                                     # CLR d0 (wrap count+1 -> 0 = OFF)
         write_state = len(s_s9)
-        s_s9[b_s9_wr + 1] = (write_state - b_s9_wr) & 0xFF
-        s_s9[b_s9_wr2 + 1] = (write_state - b_s9_wr2) & 0xFF
         # Store new state into (28, a0) preserving bit7..6 and setting bit5
         s_s9 += b"\xf8\xe1\xc0\xf8\xe5\x20"                 # d1 = (d1 & 0xC0) | 0x20
         s_s9 += b"\xa0\x00"                                 # CMP 0, d0 (new_idx == 0 -> OFF?)
@@ -637,42 +777,56 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_s9 += b"\x28\xff\xf8\xe5\x10\xf2\x11"             # ADD -1, d0; OR 0x10, d1; OR d0, d1
         s_s9 += b"\xf8\x54\x1c"                             # MOVBU d1, (28, a0)
         s_s9 += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
-        # Immediately redraw card for slot d0!
+        # Immediately redraw card for slot d0 (live SD name, else built-in fallback)!
         s_s9 += b"\x82"                                     # MOV d0, d2 (save slot)
-        s_s9 += b"\xfa\x21\xfc\x3f"                         # MOV (16380, a1), a0 (chunk2; a1=bank_ptr!)
-        s_s9 += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60" # a0 = &NAMES[slot]
+        s_s9 += b"\xb5\x00"                                 # CMP 0, a1 (bank_ptr)
+        b_s9_fb1 = len(s_s9); s_s9 += b"\xc8\x00"           # BEQ s9_fb
+        s_s9 += b"\xfa\x21\xfc\x3f"                         # MOV (16380, a1), a0 (chunk2)
+        s_s9 += b"\xb0\x00"                                 # CMP 0, a0
+        b_s9_fb2 = len(s_s9); s_s9 += b"\xc8\x00"           # BEQ s9_fb
+        s_s9 += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60"  # a0 = &NAMES[slot]
+        s_s9 += b"\xf0\x40\xa0\x00"                         # MOVBU (a0), d0; CMP 0, d0
+        b_s9_fb3 = len(s_s9); s_s9 += b"\xc8\x00"           # BEQ s9_fb (empty row)
         s_s9 += b"\x88"                                     # MOV d2, d0 (slot)
-        s_s9 += _call32(va_step9 + len(s_s9), va_card_draw, 0x00, 0x00)
+        s_s9 += alloc_b3.call(len(s_s9), va_card_draw, 0x00, 0x00)
         b_s9_ret3 = len(s_s9); s_s9 += b"\xca\x00"          # BRA s9_ret
+        s9_fb = len(s_s9)
+        s_s9 += b"\x88"                                     # MOV d2, d0 (slot)
+        s_s9 += alloc_b3.call(len(s_s9), va_card_fb_name, 0x00, 0x00)
+        s_s9 += alloc_b3.call(len(s_s9), va_card_draw, 0x00, 0x00)
+        b_s9_ret4 = len(s_s9); s_s9 += b"\xca\x00"          # BRA s9_ret
         store_off = len(s_s9)
-        s_s9[b_s9_off + 1] = (store_off - b_s9_off) & 0xFF
         s_s9 += b"\xf8\x54\x1c"                             # MOVBU d1, (28, a0) (OFF!)
         s_s9 += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
         s_s9 += b"\x80\xff\xfa\xe0\xff\x00"                 # d0 = 0xFF (OFF)
-        s_s9 += _call32(va_step9 + len(s_s9), va_card_draw, 0x00, 0x00)
+        s_s9 += alloc_b3.call(len(s_s9), va_card_draw, 0x00, 0x00)
         s9_ret = len(s_s9)
-        s_s9[b_s9_ret1 + 1] = (s9_ret - b_s9_ret1) & 0xFF
-        s_s9[b_s9_ret2 + 1] = (s9_ret - b_s9_ret2) & 0xFF
-        s_s9[b_s9_ret3 + 1] = (s9_ret - b_s9_ret3) & 0xFF
         s_s9 += b"\xdf\xc0\x0c"                             # RET [d2, d3], 12
-        place_stub(va_step9, s_s9, 0xb0)
+        for b_i, tgt, tag in [(b_s9_ret1, s9_ret_early, "s9/ret_early"), (b_s9_nobank, s9_builtin, "s9/nobank"),
+                              (b_s9_zero, s9_builtin, "s9/zero"), (b_s9_ok, s9_count_ok, "s9/ok"),
+                              (b_s9_br, s9_count_ok, "s9/br"), (b_s9_cur_on, cur_on, "s9/cur_on"),
+                              (b_s9_add, do_add, "s9/do_add"), (b_s9_ge0, chk_hi, "s9/chk_hi"),
+                              (b_s9_wr, write_state, "s9/wr1"), (b_s9_wr2, write_state, "s9/wr2"),
+                              (b_s9_off, store_off, "s9/store_off"), (b_s9_fb1, s9_fb, "s9/fb1"),
+                              (b_s9_fb2, s9_fb, "s9/fb2"), (b_s9_fb3, s9_fb, "s9/fb3"),
+                              (b_s9_ret3, s9_ret, "s9/ret3"), (b_s9_ret4, s9_ret, "s9/ret4")]:
+            s_s9[b_i + 1] = rel8(b_i, tgt, tag)
+        va_step9 = alloc_b3.take("step9", s_s9)
 
-        # (d3) va_s1_pass @ 0x60247380 (INSIDE Bank 1 < 0x602474c0! Loaded at early boot!)
+        # (d3) va_s1_pass (INSIDE Bank 1 < 0x602474c0! Loaded at early boot!)
         #      Hooked at 0x600467f3 in central UI_IN publisher (1 hit per event).
         #      Handles atomically:
         #        - S1 (0x02000100) / S2 (0x02000101): confirm + clear card + 100% PASS-THROUGH to AF!
-        #        - MENU (0x02000089) / PLAY (0x02000087) / Mode Dial (0x020219xx): clear bit6 + clear card + PASS-THROUGH!
+        #        - MENU (0x02000089) / PLAY (0x02000087) / Mode Dial (0x02021901): clear bit6 + clear card + PASS-THROUGH!
         #        - OK Down (0x02000004) / OK Up (0x02010004): confirm + clear card + 100% SWALLOW (no SCP!).
         #      CRITICAL REAL-HARDWARE BOOT GUARD:
         #        First execute original `MOVBU (0xa262a8ca), d1; CMP 0x77, d1; BNE 0x60046854`
         #        entirely inside Bank 1! During early boot (0xa262a8ca != 0x77), returns immediately!
-        check(all(b == 0xFF for b in img[va_s1_pass - BASE:va_s1_pass - BASE + 0x140]),
-              f"Bank 1 cave 0x{va_s1_pass:08x}..0x{va_s1_pass+0x140:08x} not free 0xFF")
         s_s1 = bytearray()
         s_s1 += bytes.fromhex("fca9caa862a2")               # Original MOVBU (0xa262a8ca), d1
         s_s1 += b"\xa5\x77"                                 # CMP 0x77, d1 (full UI booted?)
         s_s1 += b"\xc8\x07"                                 # BEQ +7 (skip 5B JMP when booted!)
-        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x60046854)  # Early boot -> stock return!
+        s_s1 += alloc_s1.jmp(len(s_s1), 0x60046854)  # Early boot -> stock return!
         s_s1 += b"\xfc\xcb\x00\x01\x00\x02"                 # CMP 0x02000100, d3 (S1 Down?)
         b_s1_h1 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
         s_s1 += b"\xfc\xcb\x01\x01\x00\x02"                 # CMP 0x02000101, d3 (S2 Down?)
@@ -688,16 +842,15 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         # Mode Dial (exact 0x02021901 only! Never wildcard 0x020219xx — other 0x19xx switches exist on E139!)
         s_s1 += b"\xfc\xcb\x01\x19\x02\x02"                 # CMP 0x02021901, d3 (Mode Dial?)
         b_s1_h7 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_enter
-        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # Fast PASS-THROUGH (ZERO registers modified!)
+        s_s1 += alloc_s1.jmp(len(s_s1), 0x600467f9)  # Fast PASS-THROUGH (ZERO registers modified!)
         s1_enter = len(s_s1)
         for b_h in (b_s1_h1, b_s1_h2, b_s1_h3, b_s1_h4, b_s1_h5, b_s1_h6, b_s1_h7):
-            check(0 < s1_enter - b_h < 127, f"s1_enter branch overflow: {s1_enter - b_h}")
-            s_s1[b_h + 1] = (s1_enter - b_h) & 0xFF
+            s_s1[b_h + 1] = rel8(b_h, s1_enter, "s1/enter")
         # Save d0..d3, a0..a3 (36B frame; (0, SP) reserved for CALL ret!)
         s_s1 += b"\xf8\xfe\xdc"
         s_s1 += b"\x42\x04\x46\x08\x4a\x0c\x4e\x10"
         s_s1 += b"\x43\x14\x47\x18\x4b\x1c\x4f\x20"
-        s_s1 += _call32(va_s1_pass + len(s_s1), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+        s_s1 += alloc_s1.call(len(s_s1), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
         s_s1 += b"\xb0\x00"
         b_s1_p1 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_restore_pass
         # Check OK Up (0x02010004) first
@@ -710,14 +863,13 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         s_s1 += b"\x00" + bytes([0xf8, 0x50, OK_SWALLOW_OFF])
         b_s1_sw1 = len(s_s1); s_s1 += b"\xca\x00"           # BRA s1_restore_swallow
         chk_active = len(s_s1)
-        s_s1[b_not_okup + 1] = (chk_active - b_not_okup) & 0xFF
         s_s1 += b"\xf8\x40\x1c\xf8\xec\x40"                 # MOVBU (28, a0), d0; BTST 0x40, d0
         b_s1_p3 = len(s_s1); s_s1 += b"\xc8\x00"            # BEQ s1_restore_pass (overlay not active)
         # Overlay active! Confirm LUT, clear bit6/5, clear card!
         s_s1 += b"\xf8\xe0\x9f\xf8\x50\x1c"                 # clear bit6 & bit5
         s_s1 += b"\x00" + bytes([0xf8, 0x50, DPAD_HELD_OFF])
         s_s1 += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
-        s_s1 += _call32(va_s1_pass + len(s_s1), va_card_clear, 0x00, 0x00)
+        s_s1 += alloc_s1.call(len(s_s1), va_card_clear, 0x00, 0x00)
         s_s1 += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
         # If OK Down (0x02000004): set OK_SWALLOW_OFF=1 and SWALLOW (no SCP!); else PASS-THROUGH (S1/S2/MENU/PLAY/Mode!)
         s_s1 += b"\x5b\x10"                                 # MOV (16, SP), d3
@@ -725,45 +877,63 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         b_s1_p4 = len(s_s1); s_s1 += b"\xc9\x00"            # BNE s1_restore_pass
         s_s1 += b"\x80\x01" + bytes([0xf8, 0x50, OK_SWALLOW_OFF])
         s1_restore_swallow = len(s_s1)
-        s_s1[b_s1_sw1 + 1] = (s1_restore_swallow - b_s1_sw1) & 0xFF
         s_s1 += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"
         s_s1 += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"
         s_s1 += b"\xf8\xfe\x24"
-        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x60046854)  # 100% SWALLOW (return from uiin_post!)
+        s_s1 += alloc_s1.jmp(len(s_s1), 0x60046854)  # 100% SWALLOW (return from uiin_post!)
         s1_restore_pass = len(s_s1)
         for b_p in (b_s1_p1, b_s1_p2, b_s1_p3, b_s1_p4):
-            check(0 < s1_restore_pass - b_p < 127, f"s1_pass branch overflow: {s1_restore_pass - b_p}")
-            s_s1[b_p + 1] = (s1_restore_pass - b_p) & 0xFF
+            s_s1[b_p + 1] = rel8(b_p, s1_restore_pass, "s1/restore_pass")
+        s_s1[b_not_okup + 1] = rel8(b_not_okup, chk_active, "s1/chk_active")
+        s_s1[b_s1_sw1 + 1] = rel8(b_s1_sw1, s1_restore_swallow, "s1/restore_swallow")
         s_s1 += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"
         s_s1 += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"
         s_s1 += b"\xf8\xfe\x24"
-        s_s1 += _jmp32(va_s1_pass + len(s_s1), 0x600467f9)  # 100% PASS-THROUGH (d1 already 0x77!)
-        place_stub(va_s1_pass, s_s1, 0x140)
+        s_s1 += alloc_s1.jmp(len(s_s1), 0x600467f9)  # 100% PASS-THROUGH (d1 already 0x77!)
+        va_s1_pass = alloc_s1.take("s1_pass", s_s1)
 
-        # (d4) va_osd1_flip @ 0x60248f00 (INSIDE Bank 1 < 0x60249100! Hooked at 0x601a9a24 OSD1 DMA12 commit!)
+        # (d4) va_osd1_flip (INSIDE Bank 1; hooked at 0x601a9a24 OSD1 DMA12 commit!)
         #      Every time stock Live View redraws & flips OSD1 (60fps metering/histogram/AF updates!),
         #      if lut_overlay_active (bit6) == 1, re-composite our LUT Switcher Card DIRECTLY INTO `d0`
         #      (the exact OSD1 buffer about to be flipped to 0x9c000044 — zero hardcoded buffer addresses!)
-        va_osd1_flip = 0x60248f00
-        check(all(b == 0xFF for b in img[va_osd1_flip - BASE:va_osd1_flip - BASE + 0x100]),
-              f"Bank 1 cave 0x{va_osd1_flip:08x}..0x{va_osd1_flip+0x100:08x} not free 0xFF")
+        #
+        #      ROOT-CAUSE FIX: this stub used to `BEQ of_done` (skip the redraw entirely) whenever
+        #      bank_ptr == 0 or chunk2 == 0, and only on the LUT-ON branch.  With no QLU40.BIN on the
+        #      card the switcher was therefore drawn once and then wiped by the very next stock OSD1
+        #      redraw — the "LUT UI 闪退" symptom.  It now ALWAYS re-composites, using the built-in
+        #      fallback name when the SD bank is unavailable.
         s_of = bytearray()
-        # Save d0..d3, a0..a3 (36B frame; (0, SP) reserved for CALL ret; (4, SP) holds d0 = target OSD1 buf!)
-        s_of += b"\xf8\xfe\xdc"
-        s_of += b"\x42\x04\x46\x08\x4a\x0c\x4e\x10"
-        s_of += b"\x43\x14\x47\x18\x4b\x1c\x4f\x20"
+        # Entry trampoline.  The shared exit epilogue MUST live close to the entry so the
+        # early-out guards can reach it with an 8-bit branch, but it must NOT *be* the entry
+        # (the hook at 0x601a9a24 jumps to this address).  So: 5-byte JMP at offset 0, the
+        # epilogue right behind it, then the real body.  Patching the JMP last means the body
+        # can grow without invalidating anything.
+        s_of += b"\xdc\x00\x00\x00\x00"                     # JMP real_entry (imm patched below)
+        of_done_near = len(s_of)
+        s_of += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"
+        s_of += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"
+        s_of += b"\xf8\xfe\x28"                             # ADD 40, SP
+        s_of += bytes.fromhex("fcdc4400009c")               # Original MOV 0x9c000044, a0
+        s_of += alloc_card.jmp(len(s_of), 0x601a9a2a)
+        real_entry = len(s_of)
+        s_of += b"\xf8\xfe\xd8"                             # ADD -40, SP
+        s_of += b"\x42\x04\x46\x08\x4a\x0c\x4e\x10"         # save d0..d3 at (4..16, SP)
+        s_of += b"\x43\x14\x47\x18\x4b\x1c\x4f\x20"         # save a0..a3 at (20..32, SP)
+        # (36, SP) is the scratch slot for the current LUT index.  It cannot live in d1 (the
+        # &NAMES[slot] computation uses d1 as the 20-byte stride) nor in a0 (va_card_fb_name
+        # returns the fallback name in a0), so it gets its own stack word.
         # Early-boot safety guard: only run after full UI boot (0xa262a8ca == 0x77)!
         s_of += bytes.fromhex("fca9caa862a2")               # MOVBU (0xa262a8ca), d1
         s_of += b"\xa5\x77"                                 # CMP 0x77, d1
-        b_of_d1 = len(s_of); s_of += b"\xc9\x00"            # BNE of_done
-        s_of += _call32(va_osd1_flip + len(s_of), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
+        b_of_d1 = len(s_of); s_of += b"\xc9\x00"            # BNE of_done_near
+        s_of += alloc_card.call(len(s_of), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
         s_of += b"\xb0\x00"                                 # CMP 0, a0
-        b_of_d2 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done
+        b_of_d2 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done_near
         s_of += b"\xf8\x40\x1c"                             # MOVBU (28, a0), d0
         s_of += b"\xf8\xec\x40"                             # BTST 0x40, d0 (lut_overlay_active?)
-        b_of_d3 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done
+        b_of_d3 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done_near
         # Decrement anti-reentry cooldown (144, a0) once per OSD1 flip ONLY when 0 < cd < 0xFF
-        # (0xFF means opening LUT key is still physically held; va_toggle_key_up arms 30 on Key Up!)
+        # (0xFF means opening LUT key is still physically held; va_toggle_key_up arms N on Key Up!)
         s_of += bytes([0xfa, 0x44, TOGGLE_COOLDOWN_OFF, 0x00])  # MOVBU (144, a0), d1
         s_of += b"\xa5\x00"                                 # CMP 0, d1
         b_cd_s1 = len(s_of); s_of += b"\xc8\x00"            # BEQ cd_done
@@ -771,40 +941,54 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         b_cd_s2 = len(s_of); s_of += b"\xc8\x00"            # BEQ cd_done
         s_of += b"\x29\xff" + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])  # ADD -1, d1; store
         cd_done = len(s_of)
-        s_of[b_cd_s1 + 1] = (cd_done - b_cd_s1) & 0xFF
-        s_of[b_cd_s2 + 1] = (cd_done - b_cd_s2) & 0xFF
+        s_of[b_cd_s1 + 1] = rel8(b_cd_s1, cd_done, "of/cd1")
+        s_of[b_cd_s2 + 1] = rel8(b_cd_s2, cd_done, "of/cd2")
         # Load target OSD1 buffer ptr from (4, SP) into a2 (exact d0 being flipped to DMA12!)
         s_of += b"\x5e\x04"                                 # MOV (4, SP), a2
         # Overlay active! Draw current LUT state (ON slot 0..7 or OFF 0xFF) directly into a2!
         s_of += b"\xf8\xec\x10"                             # BTST 0x10, d0 (LUT ON?)
         b_of_off = len(s_of); s_of += b"\xc8\x00"           # BEQ of_draw_off
-        s_of += b"\xf8\xe0\x0f\xf1\xe1"                     # d0 = slot 0..7; a1 = slot
-        s_of += b"\xf8\x20\x08"                             # a0 = bank_ptr
-        s_of += b"\xb0\x00"                                 # CMP 0, a0 (safety guard)
-        b_of_d4 = len(s_of); s_of += b"\xc8\x00"
-        s_of += b"\xfa\x20\xfc\x3f"                         # a0 = chunk2
-        s_of += b"\xb0\x00"                                 # CMP 0, a0 (safety guard)
-        b_of_d5 = len(s_of); s_of += b"\xc8\x00"
-        s_of += b"\x85\x14\xf2\x44\xfc\xc0\xa0\x28\x00\x00\xf1\x60" #? keep exact fa c0 a0 28!
-        s_of = s_of[:-12]
-        s_of += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x60" # a0 = &NAMES[slot]
-        s_of += b"\xf1\xd4"                                 # d0 = slot
-        s_of += _call32(va_osd1_flip + len(s_of), va_card_draw_buf, 0x00, 0x00)
-        b_of_d6 = len(s_of); s_of += b"\xca\x00"            # BRA of_done
+        # --- LUT ON: always re-composite; fall back to the built-in name when the bank is absent ---
+        s_of += b"\xf8\xe0\x0f"                             # d0 = slot 0..7
+        s_of += b"\x42\x24"                                 # MOV d0, (36, SP) (save slot)
+        s_of += b"\x93"                                     # MOV a0, a3 (a3 = QSC4; a0 is about to be clobbered)
+        s_of += alloc_card.call(len(s_of), va_card_fb_name, 0x00, 0x00)  # a0 = fallback name
+        s_of += b"\xf8\x27\x08"                             # MOV (8, a3), a1 (bank_ptr)
+        s_of += b"\xb5\x00"                                 # CMP 0, a1
+        b_of_d4 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_draw_on
+        s_of += b"\xfa\x27\xfc\x3f"                         # MOV (16380, a3), a1 (chunk2)
+        s_of += b"\xb5\x00"                                 # CMP 0, a1
+        b_of_d5 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_draw_on
+        s_of += b"\x58\x24"                                 # MOV (36, SP), d0 (slot)
+        s_of += b"\x85\x14\xf2\x44\xfa\xc0\xa0\x28\xf1\x61"  # a1 = &NAMES[slot]
+        s_of += b"\xf0\x41"                                 # MOVBU (a1), d0
+        s_of += b"\xa0\x00"                                 # CMP 0, d0
+        b_of_d6 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_draw_on (empty row)
+        s_of += b"\x94"                                     # MOV a1, a0 (real SD name)
+        of_draw_on = len(s_of)
+        s_of += b"\x58\x24"                                 # MOV (36, SP), d0 (slot)
+        s_of += alloc_card.call(len(s_of), va_card_draw_buf, 0x00, 0x00)
+        b_of_d7 = len(s_of); s_of += b"\xca\x00"            # BRA of_done_far
         of_draw_off = len(s_of)
-        s_of[b_of_off + 1] = (of_draw_off - b_of_off) & 0xFF
         s_of += b"\x80\xff\xfa\xe0\xff\x00"                 # d0 = 0xFF (OFF)
-        s_of += _call32(va_osd1_flip + len(s_of), va_card_draw_buf, 0x00, 0x00)
-        of_done = len(s_of)
-        for b_d in (b_of_d1, b_of_d2, b_of_d3, b_of_d4, b_of_d5, b_of_d6):
-            check(0 < of_done - b_d < 127, f"osd1_flip branch overflow: {of_done - b_d}")
-            s_of[b_d + 1] = (of_done - b_d) & 0xFF
+        s_of += alloc_card.call(len(s_of), va_card_draw_buf, 0x00, 0x00)
+        of_done_far = len(s_of)
         s_of += b"\x58\x04\x59\x08\x5a\x0c\x5b\x10"
         s_of += b"\x5c\x14\x5d\x18\x5e\x1c\x5f\x20"
-        s_of += b"\xf8\xfe\x24"
+        s_of += b"\xf8\xfe\x28"                             # ADD 40, SP
         s_of += bytes.fromhex("fcdc4400009c")               # Original MOV 0x9c000044, a0
-        s_of += _jmp32(va_osd1_flip + len(s_of), 0x601a9a2a)
-        place_stub(va_osd1_flip, s_of, 0x100)
+        s_of += alloc_card.jmp(len(s_of), 0x601a9a2a)
+        for b_d, tgt, tag in [(b_of_d1, of_done_near, "of/d1"), (b_of_d2, of_done_near, "of/d2"),
+                              (b_of_d3, of_done_near, "of/d3"), (b_of_off, of_draw_off, "of/off"),
+                              (b_of_d4, of_draw_on, "of/bank"), (b_of_d5, of_draw_on, "of/chunk2"),
+                              (b_of_d6, of_draw_on, "of/empty"), (b_of_d7, of_done_far, "of/far")]:
+            s_of[b_d + 1] = rel8(b_d, tgt, tag)
+        # Close the entry trampoline: offset 0 holds JMP <real_entry>.
+        check(s_of[0] == 0xDC and real_entry < 0x7FFFFFFF, "osd1_flip trampoline is malformed")
+        struct.pack_into("<i", s_of, 1, real_entry)
+        va_osd1_flip = alloc_card.take("osd1_flip", s_of)
+        log(f"  [TOGGLE] osd1_flip @ 0x{va_osd1_flip:08x}: entry JMP -> body @ +{real_entry}, "
+            f"shared exit @ +{of_done_near} ({len(s_of)}B)")
 
     # --- 5. Patch ONLY 1 ui_cave site (hold+D-pad L/R) + 4 sd_ind HUD sites ---
     def patch_site(va, old_hex, new_bytes, name):
@@ -822,10 +1006,16 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
         patch_site(0x613a0470, "82dd071846ff0000", _jmp32(0x613a0470, va_step9) + b"\xcb\xcb\xcb", "ui_dial_step_9state")
         patch_site(0x600467f3, "fca9caa862a2", _jmp32(0x600467f3, va_s1_pass) + b"\xcb", "uiin_s1_passthrough")
         patch_site(0x601a9a24, "fcdc4400009c", _jmp32(0x601a9a24, va_osd1_flip) + b"\xcb", "osd1_flip_compositor")
-        # Extend real-hardware-proven loader_bank1 (0x60046584) from 0x602474c0 -> 0x60249100
-        # so nova_lut_card (0x60247500..0x60248e50) + va_osd1_flip (0x60248f00) are loaded at boot!
-        patch_site(0x60046584, "fcccc0742460", bytes.fromhex("fccc00912460"), "loader_bank1_nova_card")
-        log("  [TOGGLE] LUMIX S9 Toggle Mode active (100% Bank1-loaded: s1_pass @ 0x60247380, card @ 0x60247500, osd1_flip @ 0x60248f00, loader_bank1 -> 0x60249100)")
+        # Extend real-hardware-proven loader_bank1 (0x60046584) from 0x602474c0 -> 0x6024A000 so
+        # va_s1_pass + the whole NOVA card payload + va_osd1_flip are all loaded at boot.
+        # 0x6024A000 is still far below Bank 1's real end (0x6024f1c0), and that whole tail is
+        # free 0xFF, so nothing is lost by loading it.
+        patch_site(0x60046584, "fcccc0742460", bytes.fromhex("fccc0000a460"), "loader_bank1_nova_card")
+        log(f"  [TOGGLE] LUMIX S9 Toggle Mode active (Bank1-loaded: s1_pass @ 0x{va_s1_pass:08x}, "
+            f"card @ 0x{alloc_card.start:08x}, osd1_flip @ 0x{va_osd1_flip:08x}, loader_bank1 -> 0x6024A000)")
+        log(f"  [TOGGLE] Bank3 stubs: {alloc_b3.summary()}")
+        log(f"  [TOGGLE] cooldown armed to {TOGGLE_COOLDOWN_ARMED} OSD1 flips; "
+            f"built-in LUT count {BUILTIN_LUT_COUNT} + fallback names when no QLU40.BIN")
 
     # sd_ind HUD: fid=17 + width=112px + live dynamic name from SD QLU40.BIN
     patch_site(0x61640752, "8f30", b"\x8f\x70", "sd_ind_width_tft")
@@ -837,19 +1027,52 @@ def apply_lut_ux_enhancements(img, quasi_cfg, nova_card=False, log=print):
     log("  [UX] EVF/LCD HUD dynamic SD names active (reads QLU40.BIN NAMES @ chunk2+10400, fid=17, 112px)")
     log("  [UX] Controls: Short-press=ON/OFF, Hold + Dial OR Hold + D-pad Left/Right = Prev/Next LUT")
 
+    # --- 6. Emit a machine-readable symbol table -----------------------------------
+    #  Regression scripts must never hard-code stub addresses: the CaveAllocator packs
+    #  stubs contiguously, so inserting a single instruction shifts everything after it
+    #  and a stale script then jumps into the middle of an instruction (which looks
+    #  exactly like a firmware crash).  build_firmware() writes this as
+    #  <output>.symbols.json and tools/nova_sweep.py renders the sweep from it.
+    symbols = {"base": BASE, "qsc4_getter": 0x60801C78, "ui_cave_lut_key": 0x613A0388}
+    for _name, _va in [
+        ("hrst_hide", va_hrst_hide_only),
+        ("dpad", va_dpad),
+        ("hset", va_hset),
+        ("hrst", va_hrst),
+        ("toggle_key", va_toggle_key),
+        ("toggle_key_up", va_toggle_key_up),
+        ("step9", va_step9),
+        ("s1_pass", va_s1_pass),
+        ("osd1_flip", va_osd1_flip),
+        ("card_draw", va_card_draw),
+        ("card_clear", va_card_clear),
+        ("card_draw_buf", va_card_draw_buf),
+        ("card_fb_name", va_card_fb_name),
+    ]:
+        if _va is not None:
+            symbols[_name] = _va
+    symbols["card"] = {
+        "x": nova_lut_card.CARD_X if nova_card else None,
+        "y": nova_lut_card.CARD_Y if nova_card else None,
+        "w": nova_lut_card.CARD_W if nova_card else None,
+        "h": nova_lut_card.CARD_H if nova_card else None,
+        "stride": nova_lut_card.STRIDE if nova_card else None,
+        "buf_a": nova_lut_card.OSD1_BUF_A if nova_card else None,
+        "buf_b": nova_lut_card.OSD1_BUF_B if nova_card else None,
+    }
+    return symbols
 
-def apply_nova_amber_palette(img, log=print):
+
+def apply_nova_amber_palette(img, alloc_b3, log=print):
     """Lumix NOVA-inspired Obsidian + Warm Amber-Gold theme via VSC palette writer @ 0x6004492f.
 
     Transforms Olympus neon lime-green YCbCr highlight entries (0x76<=Cr<=0x8b, Cb<=0x5c, Y>=0x45)
     into silky warm amber-gold (#FFB700..#845B00) in real time, preserving exact alpha, brightness
     gradient, and every other UI color (white, gray, red, blue, orange) untouched.
-    """
-    va_pal = 0x607f1dc0
-    off_pal = va_pal - BASE
-    check(all(b == 0xFF for b in img[off_pal:off_pal + 0x100]),
-          "PRE_BLOB_A cave 0x607f1dc0..0x607f1ec0 is not free 0xFF")
 
+    The stub is placed through the Bank 3 CaveAllocator right after the LUT UX stubs, so
+    --nova-ui and --nova-card can now be combined (previously they collided at 0x607f1dc0).
+    """
     s = bytearray()
     # Save d0, d1, d3 on stack (12B)
     s += b"\xf8\xfe\xf4"                                    # ADD -12, SP
@@ -889,17 +1112,16 @@ def apply_nova_amber_palette(img, log=print):
     s += b"\xf2\x14"                                        # OR d1, d0
     s += b"\xf1\xe0"                                        # MOV d0, a0 (write back NOVA amber-gold!)
     skip = len(s)
-    # Restore d0, d1, d3 and return via RETS (shared helper for OSD3 @ 0x600448fa & OSD2 @ 0x6004492f!)
+    # Restore d0, d1, d3 and return (shared helper for OSD3 @ 0x600448fa & OSD2 @ 0x6004492f!)
     s += b"\x58\x00"                                        # MOV (0, SP), d0
     s += b"\x59\x04"                                        # MOV (4, SP), d1
     s += b"\x5b\x08"                                        # MOV (8, SP), d3
     s += b"\xf8\xfe\x0c"                                    # ADD 12, SP
     s += b"\xdf\x00\x00"                                    # RET [], 0 (matches CALL ..., 0x00, 0x00)
-    for b_off in (b_sk1, b_sk2, b_sk3, b_sk4):
-        disp = skip - b_off
-        check(0 < disp < 127, f"nova_pal skip branch overflow: {disp}")
-        s[b_off + 1] = disp & 0xFF
+    for b_off, tag in [(b_sk1, "pal/sk1"), (b_sk2, "pal/sk2"), (b_sk3, "pal/sk3"), (b_sk4, "pal/sk4")]:
+        s[b_off + 1] = rel8(b_off, skip, tag)
 
+    va_pal = alloc_b3.next_va()
     # Entry 1: OSD3 hook @ 0x600448fa (f1 ed f3 c9 bf 01)
     va_osd3 = va_pal + len(s)
     s += _call32(va_pal + len(s), va_pal, 0x00, 0x00)       # CALL nova_transform_a0
@@ -912,8 +1134,7 @@ def apply_nova_amber_palette(img, log=print):
     s += b"\xf1\xe9\xf3\xcd\xbf\x02"                        # MOV d2, a1; MOV a0, (a1); CMP 2, a3
     s += _jmp32(va_pal + len(s), 0x60044935)
 
-    check(len(s) <= 0x100, f"nova_pal stub too large: {len(s)}")
-    img[off_pal:off_pal + len(s)] = s
+    va_pal = alloc_b3.take("nova_amber_palette", s)
 
     # Patch BOTH VSC palette stores (OSD3 @ 0x600448fa + OSD2 @ 0x6004492f)
     for hook_va, old_hex, target_va, tag in [
@@ -923,7 +1144,8 @@ def apply_nova_amber_palette(img, log=print):
         h_off = hook_va - BASE
         check(bytes(img[h_off:h_off + 6]) == bytes.fromhex(old_hex), f"VSC {tag} hook mismatch @ 0x{hook_va:08x}")
         img[h_off:h_off + 6] = _jmp32(hook_va, target_va) + b"\xcb"
-    log(f"  [NOVA] Warm Amber-Gold OSD theme active (OSD3+OSD2 palette hooks -> 0x{va_pal:08x}, {len(s)}B)")
+    log(f"  [NOVA] Warm Amber-Gold OSD theme active (OSD3+OSD2 palette hooks -> 0x{va_pal:08x}, {len(s)}B, "
+        f"Bank3 {alloc_b3.remaining()}B still free)")
 
 
 def apply_video_bitrate_mod(img, plains, log=print):
@@ -1232,11 +1454,25 @@ def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_ba
         apply_zh_localization(img, plains, log=log)
 
     log("4b. Applying Quasi LUT UX enhancements (H1 preview, film names, cinema HUD fid=17, D-pad L/R)...")
-    apply_lut_ux_enhancements(img, quasi_cfg, nova_card=nova_card, log=log)
+    # Self-auditing cave allocators. Regions verified all-0xFF in stock E139 v1.6:
+    #   Bank 3  0x607f1b00..0x607f2000 (1280 B)  — code cave above PRE_BLOB_A
+    #   Bank 1  0x60247380..0x60247500 ( 384 B)  — va_s1_pass, loaded at early boot
+    #   Bank 1  0x60247500..0x6024a000 (11008 B) — NOVA card payload + va_osd1_flip
+    alloc_b3 = CaveAllocator(img, "bank3", 0x607F1B00, 0x607F2000)
+    alloc_s1 = CaveAllocator(img, "bank1.s1", 0x60247380, 0x60247500)
+    alloc_card = CaveAllocator(img, "bank1.card", 0x60247500, 0x6024A000)
+    symbols = apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card,
+                                       nova_card=nova_card, log=log)
 
     if nova_ui:
         log("4b+. Applying Lumix NOVA-style Warm Amber-Gold OSD theme...")
-        apply_nova_amber_palette(img, log=log)
+        apply_nova_amber_palette(img, alloc_b3, log=log)
+
+    # Prove every CALL / JMP emitted into a cave lands exactly on its intended target.
+    n_br = sum(a.verify() for a in (alloc_b3, alloc_s1, alloc_card))
+    log(f"4b++. Cave audit OK: {n_br} CALL/JMP targets re-read from the image and verified; "
+        f"Bank3 {alloc_b3.remaining()}B / Bank1.s1 {alloc_s1.remaining()}B / "
+        f"Bank1.card {alloc_card.remaining()}B still free")
 
     if high_bitrate:
         log("4c. Applying experimental H.264 high-bitrate video mod (4K 160M / 1080p SF 100M / F 60M)...")
@@ -1248,6 +1484,28 @@ def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_ba
     # Export om-emu expanded overlay JSON for direct simulator verification
     output_path.parent.mkdir(parents=True, exist_ok=True)
     write_om_emu_patch_json(stock_bytes, stock_img, img, output_path.with_suffix(".om_emu_patch.json"), log=log)
+
+    # Emit the stub symbol table. tools/nova_sweep.py renders the regression script
+    # from this file, so no script ever hard-codes a stub address again.
+    symbols["caves"] = {
+        "bank3": [alloc_b3.start, alloc_b3.end, alloc_b3.remaining()],
+        "bank1_s1": [alloc_s1.start, alloc_s1.end, alloc_s1.remaining()],
+        "bank1_card": [alloc_card.start, alloc_card.end, alloc_card.remaining()],
+    }
+    symbols["nova_card"] = bool(nova_card)
+    symbols["nova_ui"] = bool(nova_ui)
+    symbols["version"] = version
+    # Authoritative placement record (name, VA, exact length, cave) straight from the
+    # allocators: tools/nova_image.py derives its region audit from this instead of a
+    # hand-maintained table that silently rots whenever a stub changes size.
+    symbols["placed"] = (
+        [{"name": t, "va": v, "len": n, "cave": "bank3"} for v, n, t in alloc_b3.placed]
+        + [{"name": t, "va": v, "len": n, "cave": "bank1_s1"} for v, n, t in alloc_s1.placed]
+        + [{"name": t, "va": v, "len": n, "cave": "bank1_card"} for v, n, t in alloc_card.placed]
+    )
+    sym_path = output_path.with_suffix(".symbols.json")
+    sym_path.write_text(json.dumps(symbols, indent=2, sort_keys=True), encoding="utf-8")
+    log(f"  Stub symbols ({len(symbols)} entries) -> {sym_path}")
 
     log(f"6. Repacking 6 firmware blocks (version=0x{version:04x}) & computing checksums...")
     out = bytearray()
