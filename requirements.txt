@@ -1,0 +1,16 @@
+# Build dependencies for the E139 (E-M1 Mark III) custom firmware.
+#
+#   pip install -r requirements.txt
+#
+# Python 3.14 is what this project is built and verified with (3.13 on this machine has
+# no Pillow, and the build hard-fails with ModuleNotFoundError: PIL).
+#
+# Pillow is the only third-party runtime dependency: tools/nova_lut_card.py rasterises
+# the LUT Switcher Card glyphs from the Windows system fonts (C:\Windows\Fonts).
+#
+# Everything else is the standard library, plus:
+#   - Node.js >= 22 for the om-emu regression (om-emu/emu/bin/session.mjs), no npm deps.
+#   - The upstream reference trees (E-M1-Miii/, om-emu/, oly_fw_analysis/, om-c-firmware/),
+#     which are gitignored; build_custom_e139.py imports olyfw/modcore from them.
+
+Pillow>=10.0
