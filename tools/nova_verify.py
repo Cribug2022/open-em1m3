@@ -41,6 +41,9 @@ EXIT_TAGS = {"s1", "ok", "menu", "play", "modedial", "s2"}
 # Baseline states: snapshot tag -> dump prefix in build/card_baseline.  Only the two
 # states a baseline was captured for are compared byte for byte; every other state is
 # checked structurally (painted / cleared), which is what the 闪退 criterion needs.
+# `s2` has its own baseline on disk but is NOT compared: that tag is taken after the
+# full shutter press, i.e. a state where the card must be gone (see EXIT_TAGS).
+BASELINE = {"open": "base_off", "slot1": "base_s1"}
 
 
 def run_session(script: Path, patch: str, out_dir: Path, card: str | None,
