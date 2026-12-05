@@ -312,12 +312,20 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
     LUT_KEY_HELD_OFF = 126    # 0x7e: 1B edge-latch for LUT key Down/Up (Olympus dispatches key 6x!)
     OK_SWALLOW_OFF = 127      # 0x7f: 1B latch so all 6 OK:down hits are swallowed without opening SCP
     HUD_BUF_OFF = 128         # 0x80: 12B UTF-16LE dynamic HUD buffer inside uncached QSC4 RAM
-    TOGGLE_COOLDOWN_OFF = 144 # 0x90: 1B anti-bounce cooldown, counted down once per OSD1 flip
-    # Cooldown armed on Key-Up. It is measured in OSD1 flips, NOT milliseconds, so its real
-    # duration is display-rate dependent: 12 flips is ~0.2 s at 60 fps and ~3 s on the (slow)
-    # JS emulator. 30 flips was ~8 s in the emulator, which locked the LUT key out for far
-    # too long; 12 still debounces a 5-20 ms physical bounce with a wide margin.
-    TOGGLE_COOLDOWN_ARMED = 12
+    TOGGLE_COOLDOWN_OFF = 144 # 0x90: 1B hold-lock: 0xFF while the opening LUT key is still down
+    LATCH_TTL_OFF = 145       # 0x91: 1B frames left before the key latch auto-expires
+    # Cooldown values. 0xFF means "the key that opened the card has not been released yet":
+    # it swallows the key-repeat Down events of that same physical press.  Anything else
+    # (including 0) means the press is over, so the next Down is a NEW press.
+    TOGGLE_COOLDOWN_HELD = 0xFF
+    # The latch used to be cleared ONLY by the Key Up hook. On real hardware Up can be lost
+    # (releasing inside the LUT UI, an OK/S1 press that swallows the event, a custom
+    # shortcut function key that does not pair Down with Up). A lost Up then wedged the
+    # latch at 1 and EVERY later press was dropped at the entry: the "press it several
+    # times before it shows up" report, and after confirming with OK / half-press, "it
+    # never opens again". The latch now carries its own expiry, decremented once per OSD1
+    # flip, so a lost Up heals after at most LATCH_TTL_FRAMES (~0.2 s at 60 fps).
+    LATCH_TTL_FRAMES = 12
     BUILTIN_LUT_COUNT = 8     # used whenever the SD QLU40.BIN bank is absent / empty / corrupt
 
     # --- 1. Fix H1 left-tab preview blank row (sibling 0x13ce H1 group descriptors) ---
@@ -642,13 +650,22 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
         have_qsc4 = len(s_tk)
         s_tk[b_have_q + 1] = rel8(b_have_q, have_qsc4, "tk/have_qsc4")
-        # Edge-latch: Olympus dispatches a single key press to ~6 subscribers!
-        # Only act on Hit 1 (LUT_KEY_HELD_OFF == 0); swallow hits 2..6 immediately.
+        # Edge-latch with a TTL.  Olympus dispatches a single physical press to ~6
+        # subscribers, so only the first hit may act.  A latch that is still set while its
+        # TTL has run out means the Key Up never arrived: treat it as a NEW press instead of
+        # swallowing it forever (see LATCH_TTL_FRAMES).
         s_tk += bytes([0xf8, 0x40, LUT_KEY_HELD_OFF])       # MOVBU (126, a0), d0
         s_tk += b"\xa0\x00"                                 # CMP 0, d0
-        s_tk += b"\xc8\x07"                                 # BEQ +7 (skip 5B JMP)
-        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
+        b_tk_new1 = len(s_tk); s_tk += b"\xc8\x00"          # BEQ tk_new_press (latch clear)
+        s_tk += bytes([0xfa, 0x40, LATCH_TTL_OFF, 0x00])          # MOVBU (145, a0), d0
+        s_tk += b"\xa0\x00"                                 # CMP 0, d0
+        b_tk_new2 = len(s_tk); s_tk += b"\xc8\x00"          # BEQ tk_new_press (TTL expired)
+        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)         # duplicate hit -> swallow
+        tk_new_press = len(s_tk)
+        s_tk[b_tk_new1 + 1] = rel8(b_tk_new1, tk_new_press, "tk/new1")
+        s_tk[b_tk_new2 + 1] = rel8(b_tk_new2, tk_new_press, "tk/new2")
         s_tk += b"\x80\x01" + bytes([0xf8, 0x50, LUT_KEY_HELD_OFF])  # latch = 1
+        s_tk += bytes([0x80, LATCH_TTL_FRAMES]) + bytes([0xfa, 0x50, LATCH_TTL_OFF, 0x00])
         s_tk += b"\xf8\x40\x1c"                             # MOVBU (28, a0), d0
         s_tk += b"\xf8\xec\x40"                             # BTST 0x40, d0 (already active?)
         b_tk_close = len(s_tk); s_tk += b"\xc9\x00"         # BNE tk_close
@@ -657,8 +674,8 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         s_tk += bytes([0xf8, 0x54, PREV_LUT_OFF])           # MOVBU d1, (125, a0) (prev_lut_idx)
         s_tk += b"\xf8\xe0\xdf\xf8\xe4\x40"                 # AND ~0x20, d0; OR 0x40, d0
         s_tk += b"\xf8\x50\x1c"                             # MOVBU d0, (28, a0)
-        # Lock cooldown at 0xFF while opening key is held; va_toggle_key_up starts the
-        # post-release countdown so holding the key can NEVER drain the cooldown before release!
+        # Hold-lock: 0xFF while the opening key is still down, so key-repeat Down events of
+        # this same physical press cannot immediately close what they just opened.
         s_tk += b"\x85\xff" + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])  # MOV -1 (0xFF), d1; MOVBU d1, (144, a0)
         s_tk += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1 (HUD redraw)
         # Immediate OSD1 card draw so card appears with 0ms latency!
@@ -691,36 +708,41 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         for b_o, tgt, tag in [(b_tk_off, tk_draw_off, "tk/off"), (b_tk_np1, tk_fb, "tk/bank"),
                               (b_tk_np2, tk_fb, "tk/chunk2"), (b_tk_np3, tk_fb, "tk/empty")]:
             s_tk[b_o + 1] = rel8(b_o, tgt, tag)
-        # --- Active -> Idle (2nd press of LUT key): confirm & clear card (guarded by cooldown!) ---
+        # --- Active -> Idle (2nd press of LUT key): confirm & clear card ---
         tk_close = len(s_tk)
         s_tk[b_tk_close + 1] = rel8(b_tk_close, tk_close, "tk/close")
-        # If cooldown != 0 (0xFF held or 1..N post-release), swallow duplicate/bounced Down!
+        # Only a still-held opening key is swallowed; any real 2nd press closes immediately.
+        # Testing `cooldown != 0` here used to be wrong: after a normal release the cooldown
+        # sat at 12 frames and ate the user's closing press ("press it twice to close it").
         s_tk += bytes([0xfa, 0x44, TOGGLE_COOLDOWN_OFF, 0x00])  # MOVBU (144, a0), d1
-        s_tk += b"\xa5\x00"                                 # CMP 0, d1
-        s_tk += b"\xc8\x07"                                 # BEQ +7 (cooldown expired -> close!)
-        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
+        s_tk += b"\xfa\xc9\xff\x00"                         # CMP 255, d1 (still held?)
+        b_tk_held = len(s_tk); s_tk += b"\xc9\x00"          # BNE tk_do_close (released -> close!)
+        s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)         # held -> swallow key-repeat
+        tk_do_close = len(s_tk)
+        s_tk[b_tk_held + 1] = rel8(b_tk_held, tk_do_close, "tk/do_close")
         s_tk += b"\xf8\xe0\x9f\xf8\x50\x1c"                 # clear bit6 & bit5
         s_tk += b"\x00" + bytes([0xf8, 0x50, DPAD_HELD_OFF])
         s_tk += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
+        s_tk += bytes([0xf8, 0x50, LUT_KEY_HELD_OFF])       # latch = 0 (press fully handled)
+        s_tk += bytes([0xfa, 0x50, LATCH_TTL_OFF, 0x00])          # TTL = 0
+        s_tk += bytes([0xfa, 0x50, TOGGLE_COOLDOWN_OFF, 0x00])    # hold-lock released
         s_tk += alloc_b3.call(len(s_tk), va_card_clear, 0x00, 0x00)
         s_tk += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
         s_tk += alloc_b3.jmp(len(s_tk), 0x613a0467)
         va_toggle_key = alloc_b3.take("toggle_key", s_tk)
 
-        # (d1b) va_toggle_key_up (clear LUT_KEY_HELD_OFF, arm post-release cooldown, swallow!)
+        # (d1b) va_toggle_key_up (clear the latch + release the hold-lock, swallow!)
+        #       This is now a fast path, not a correctness requirement: the latch also
+        #       expires on its own (LATCH_TTL_FRAMES) when this event never arrives.
         s_tku = bytearray()
         s_tku += alloc_b3.call(len(s_tku), 0x60801c78, 0x00, 0x00)
         s_tku += b"\xb0\x00"
         b_tku_sw = len(s_tku); s_tku += b"\xc8\x00"
         s_tku += b"\x00" + bytes([0xf8, 0x50, LUT_KEY_HELD_OFF])
-        # If cooldown == 0xFF (end of opening press), arm the post-release cooldown!
-        s_tku += bytes([0xfa, 0x44, TOGGLE_COOLDOWN_OFF, 0x00])  # MOVBU (144, a0), d1
-        s_tku += b"\xfa\xc9\xff\x00"                        # CMP 255, d1
-        b_tku_ncd = len(s_tku); s_tku += b"\xc9\x00"        # BNE tku_sw
-        s_tku += bytes([0x85, TOGGLE_COOLDOWN_ARMED]) + bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])
+        s_tku += bytes([0xfa, 0x50, LATCH_TTL_OFF, 0x00])
+        s_tku += bytes([0xfa, 0x50, TOGGLE_COOLDOWN_OFF, 0x00])
         tku_sw = len(s_tku)
         s_tku[b_tku_sw + 1] = rel8(b_tku_sw, tku_sw, "tku/swallow")
-        s_tku[b_tku_ncd + 1] = rel8(b_tku_ncd, tku_sw, "tku/no_cooldown")
         s_tku += alloc_b3.jmp(len(s_tku), 0x613a0467)
         va_toggle_key_up = alloc_b3.take("toggle_key_up", s_tku)
 
@@ -869,6 +891,12 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         s_s1 += b"\xf8\xe0\x9f\xf8\x50\x1c"                 # clear bit6 & bit5
         s_s1 += b"\x00" + bytes([0xf8, 0x50, DPAD_HELD_OFF])
         s_s1 += bytes([0xf8, 0x50, OK_SWALLOW_OFF])
+        # Confirm/exit also settles the key latch and the hold-lock.  Without this the latch
+        # stayed at 1 whenever the corresponding Key Up was swallowed by this very event, and
+        # the LUT key was dead until reboot ("after picking a LUT with OK it never opens again").
+        s_s1 += bytes([0xf8, 0x50, LUT_KEY_HELD_OFF])
+        s_s1 += bytes([0xfa, 0x50, LATCH_TTL_OFF, 0x00])
+        s_s1 += bytes([0xfa, 0x50, TOGGLE_COOLDOWN_OFF, 0x00])
         s_s1 += alloc_s1.call(len(s_s1), va_card_clear, 0x00, 0x00)
         s_s1 += b"\xf8\x44\x1d\xf8\xe5\x01\xf8\x54\x1d"     # (29, a0) |= 1
         # If OK Down (0x02000004): set OK_SWALLOW_OFF=1 and SWALLOW (no SCP!); else PASS-THROUGH (S1/S2/MENU/PLAY/Mode!)
@@ -929,11 +957,37 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         s_of += alloc_card.call(len(s_of), 0x60801c78, 0x00, 0x00)  # a0 = QSC4
         s_of += b"\xb0\x00"                                 # CMP 0, a0
         b_of_d2 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done_near
+        # --- key-latch expiry (deliberately BEFORE the bit6 test) -------------------
+        # One physical press is delivered ~6 times, so the entry latch must stay up for
+        # those hits; it is normally cleared by the Key Up hook.  When that event is lost
+        # (release inside the LUT UI, a swallowed OK/S1, a shortcut function key that never
+        # sends Up) the latch would stay set forever and EVERY later press would be dropped
+        # at the entry.  Expiring it on a frame count heals that -- and the expiry must NOT
+        # depend on bit6, because the camera clears bit6 by itself when another overlay
+        # takes the screen, which would otherwise freeze the countdown and wedge the key.
+        s_of += bytes([0xf8, 0x44, LUT_KEY_HELD_OFF])       # MOVBU (126, a0), d1
+        s_of += b"\xa5\x00"                                 # CMP 0, d1
+        b_ttl_0 = len(s_of); s_of += b"\xc8\x00"            # BEQ ttl_done (no latch)
+        s_of += bytes([0xfa, 0x44, LATCH_TTL_OFF, 0x00])    # MOVBU (145, a0), d1
+        s_of += b"\xa5\x00"                                 # CMP 0, d1
+        b_ttl_w = len(s_of); s_of += b"\xc8\x00"            # BEQ ttl_wedge (latch stuck, no ttl)
+        s_of += b"\x29\xff"                                 # ADD -1, d1
+        s_of += bytes([0xfa, 0x54, LATCH_TTL_OFF, 0x00])    # MOVBU d1, (145, a0)
+        s_of += b"\xa5\x00"                                 # CMP 0, d1
+        b_ttl_1 = len(s_of); s_of += b"\xc9\x00"            # BNE ttl_done (still counting)
+        ttl_wedge = len(s_of)
+        s_of += b"\x01"                                     # CLR d1
+        s_of += bytes([0xf8, 0x54, LUT_KEY_HELD_OFF])       # latch = 0
+        s_of += bytes([0xfa, 0x54, TOGGLE_COOLDOWN_OFF, 0x00])    # drop the hold-lock too
+        ttl_done = len(s_of)
+        for b_t, tgt, tag in [(b_ttl_0, ttl_done, "of/ttl0"), (b_ttl_w, ttl_wedge, "of/ttlw"),
+                              (b_ttl_1, ttl_done, "of/ttl1")]:
+            s_of[b_t + 1] = rel8(b_t, tgt, tag)
         s_of += b"\xf8\x40\x1c"                             # MOVBU (28, a0), d0
         s_of += b"\xf8\xec\x40"                             # BTST 0x40, d0 (lut_overlay_active?)
         b_of_d3 = len(s_of); s_of += b"\xc8\x00"            # BEQ of_done_near
-        # Decrement anti-reentry cooldown (144, a0) once per OSD1 flip ONLY when 0 < cd < 0xFF
-        # (0xFF means opening LUT key is still physically held; va_toggle_key_up arms N on Key Up!)
+        # Decrement the hold-lock (144, a0) once per OSD1 flip ONLY when 0 < cd < 0xFF
+        # (0xFF means the opening LUT key is still physically held!)
         s_of += bytes([0xfa, 0x44, TOGGLE_COOLDOWN_OFF, 0x00])  # MOVBU (144, a0), d1
         s_of += b"\xa5\x00"                                 # CMP 0, d1
         b_cd_s1 = len(s_of); s_of += b"\xc8\x00"            # BEQ cd_done
@@ -1014,7 +1068,7 @@ def apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card, no
         log(f"  [TOGGLE] LUMIX S9 Toggle Mode active (Bank1-loaded: s1_pass @ 0x{va_s1_pass:08x}, "
             f"card @ 0x{alloc_card.start:08x}, osd1_flip @ 0x{va_osd1_flip:08x}, loader_bank1 -> 0x6024A000)")
         log(f"  [TOGGLE] Bank3 stubs: {alloc_b3.summary()}")
-        log(f"  [TOGGLE] cooldown armed to {TOGGLE_COOLDOWN_ARMED} OSD1 flips; "
+        log(f"  [TOGGLE] key latch TTL {LATCH_TTL_FRAMES} OSD1 flips (a lost Key Up self-heals); "
             f"built-in LUT count {BUILTIN_LUT_COUNT} + fallback names when no QLU40.BIN")
 
     # sd_ind HUD: fid=17 + width=112px + live dynamic name from SD QLU40.BIN
