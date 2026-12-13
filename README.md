@@ -1,4 +1,25 @@
-# E-M1 Mark III (E139) custom firmware -- build & test
+# Olympus E-M1 Mark III (E139) Custom Firmware & Quasi-LUT Toolkit
+
+> [!WARNING]
+> **Disclaimer / 免责声明**: Flashing unofficial firmware carries inherent risk (including bricking the camera). All firmware patches and tools in this repository are provided as-is for educational and research purposes — flash at your own risk. Please read [SAFETY_RULES.md](SAFETY_RULES.md) before modifying or flashing any firmware.
+
+![E-M1 Mark III 8-Film Quasi-LUT Preview](docs/E139_LUT_9Grid_Public_Preview.jpg)
+
+## Highlights (Release `v1.6.1-lut`)
+
+- **Real-Hardware Verified Firmware (`E1399999_EXP_FASTNAME.BIN`)**:
+  - Based on proven `E1399999_EXP` (stock v1.6) with a surgical 30-byte fix (`tools/patch_exp_instant_hud.py`) so the **bottom-right LUT name updates immediately** when switching via dial or D-pad.
+- **Curated 8-Film SD Card LUT Pack (`QLU40.BIN` / `QLU41.BIN`)**:
+  - Distinct 5-char HUD badges: `1:CC` (Classic Chrome), `2:CN` (Classic Neg), `3:RGN` (Ricoh Neg), `4:RGP` (Ricoh Pos), `5:P40` (Portra 400), `6:GLD` (Gold 200), `7:K64` (Kodachrome 64), `8:800` (CineStill 800T).
+  - Exact Q2.10 neutral-gray-constrained 3×3 CCMs (row sum = `1024`, zero green tint), capped `sat_native <= +50` (zero white-highlight neon fringes), and full Picture Mode coverage (`0..11`, including **`i-Enhance (7)`** and **`Custom (6)`**).
+- **Windows Desktop Tools (in GitHub Releases)**:
+  - **`E139_LUT_Tool_v5.exe`**: Convert arbitrary `.cube` (3D & 1D+3D Shaper) and Lightroom `.xmp` presets into `QLU40.BIN` / `QLU41.BIN` with zero double-S-curve and neutral-gray protection.
+  - **`E139_LUT_Simulator.exe`**: Real-time TruePic IX LUT previewer & Color-Bug Auditor (Single Live-View with bottom-right HUD badge, Split Before/After slider, 3×3 Grid Compare, RGB histogram).
+- **Anti-Brick Safety Gate (`tools/fw_safety_gate.py`)**: Static MN10300 disassembly, task-stack isolation (`UI_IN` / `osd1_flip`), native FS ABI check, and `om-emu` verification.
+
+---
+
+## Original Build & Test Guide
 
 Third-party firmware for the Olympus/OM System **E-M1 Mark III** (model code **E139**,
 stock v1.6), produced by patching a stock image.  The build is deterministic: same

@@ -1456,7 +1456,7 @@ def collect_source_b_patches(profile_path, quasi_asset_path, quasi_cfg):
 
 def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_bank_out=None,
                    quality="fast", zh_localize=True, use_film_pack=True, high_bitrate=False,
-                   xpan=False, longpress=False, nova_ui=False, nova_card=False, log=print):
+                   xpan=False, longpress=False, nova_ui=False, nova_card=False, lut_v2=False, log=print):
     """Build the merged E-M1 Mark III custom firmware and verify all checksums."""
     stock_path = Path(stock_path).resolve()
     output_path = Path(output_path).resolve()
@@ -1524,9 +1524,17 @@ def build_firmware(stock_path, output_path, version=0x1601, cube_paths=(), sd_ba
     #   Bank 1  0x60247500..0x6024a000 (11008 B) — NOVA card payload + va_osd1_flip
     alloc_b3 = CaveAllocator(img, "bank3", 0x607F1B00, 0x607F2000)
     alloc_s1 = CaveAllocator(img, "bank1.s1", 0x60247380, 0x60247500)
-    alloc_card = CaveAllocator(img, "bank1.card", 0x60247500, 0x6024A000)
-    symbols = apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card,
-                                       nova_card=nova_card, log=log)
+    alloc_card = CaveAllocator(img, "bank1.card", 0x60247500, 0x60249C00 if lut_v2 else 0x6024A000)
+    if lut_v2:
+        log("4b. Installing LUT V2 Fixed-Address SD Offload Loader + CameraAPI + S9 Trampolines...")
+        sys.path.insert(0, str(ROOT / "tools"))
+        import sd_loader
+        symbols = sd_loader.install_sd_offload_system(img, BASE, alloc_b3, alloc_s1, alloc_card, log=log)
+        symbols["base"] = BASE
+        symbols["lut_v2"] = True
+    else:
+        symbols = apply_lut_ux_enhancements(img, quasi_cfg, alloc_b3, alloc_s1, alloc_card,
+                                           nova_card=nova_card, log=log)
 
     if nova_ui:
         log("4b+. Applying Lumix NOVA-style Warm Amber-Gold OSD theme...")
@@ -1624,6 +1632,7 @@ def main():
     ap.add_argument("--longpress", action="store_true", help="Enable second long-press function on 12 buttons (second_longpress)")
     ap.add_argument("--nova-ui", action="store_true", help="Enable Lumix NOVA-style Warm Amber-Gold OSD theme")
     ap.add_argument("--nova-card", action="store_true", help="Enable Lumix NOVA-style Live View OSD1 LUT Switcher Card")
+    ap.add_argument("--lut-v2", action="store_true", help="Enable LUT V2 SD-card full-offload architecture (loader + CameraAPI + S9 UI module)")
     args = ap.parse_args()
     build_firmware(
         stock_path=args.stock,
@@ -1639,6 +1648,7 @@ def main():
         longpress=args.longpress,
         nova_ui=args.nova_ui,
         nova_card=args.nova_card,
+        lut_v2=args.lut_v2,
     )
 
 

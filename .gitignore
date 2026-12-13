@@ -12,7 +12,11 @@ oly_fw_analysis/
 om-emu/
 om-c-firmware/
 
-# Python caches
+# Python caches & local IDE / PyInstaller artifacts
 __pycache__/
 *.pyc
 .venv/
+*.spec
+*.exe
+.agent/
+.workbuddy/

@@ -23,12 +23,14 @@ else:
     _BASE_DIR = Path(__file__).resolve().parent.parent
 for _sub in (
     _BASE_DIR,
+    _BASE_DIR / "tools",
     _BASE_DIR / "scratch" / "om_c_extract",
     _BASE_DIR / "E-M1-Miii" / "tools",
 ):
     if _sub.exists() and str(_sub) not in sys.path:
         sys.path.insert(0, str(_sub))
 
+import color_pipeline as cp  # noqa: E402
 import quasi_lut  # noqa: E402
 import quasi_fit  # noqa: E402
 import quasi_bank  # noqa: E402
@@ -94,14 +96,14 @@ CUSTOM_RECIPES = {
 }
 
 DEFAULT_FILM_PRESETS = [
-    ("cl_chrome", "Classic Chrome", {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
-    ("cl_neg",    "Classic Neg",    {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
-    ("ricoh_neg", "Ricoh Neg",      {}),
-    ("ricoh_pos", "Ricoh Pos",      {}),
-    ("portra",    "Portra 400",     {"highlights": {"color": "yellow", "strength": 1}, "blacks": 1, "whites": -1}),
-    ("gold",      "Gold 200",       {"shadows": {"color": "orange-red", "strength": 1}, "highlights": {"color": "yellow", "strength": 2}, "blacks": 1}),
-    ("kchrome",   "Kodachrome 64",  {"shadows": {"color": "blue", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -2, "whites": 1}),
-    ("cinestill", "CineStill 800T", {"shadows": {"color": "blue", "strength": 2}, "highlights": {"color": "orange-red", "strength": 2}}),
+    ("cl_chrome", "Classic Chrome", "1:CC",  {"shadows": {"color": "blue-cyan", "strength": 1}, "blacks": -1}),
+    ("cl_neg",    "Classic Neg",    "2:CN",  {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
+    ("ricoh_neg", "Ricoh Neg",      "3:RGN", {"shadows": {"color": "green-cyan", "strength": 1}, "highlights": None}),
+    ("ricoh_pos", "Ricoh Pos",      "4:RGP", {"shadows": None, "highlights": None, "blacks": -2, "whites": 1}),
+    ("portra",    "Portra 400",     "5:P40", {"shadows": None, "highlights": {"color": "orange", "strength": 1}, "blacks": 1, "whites": -1}),
+    ("gold",      "Gold 200",       "6:GLD", {"shadows": {"color": "orange-red", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": 1}),
+    ("kchrome",   "Kodachrome 64",  "7:K64", {"shadows": None, "highlights": {"color": "orange", "strength": 1}, "blacks": -2, "whites": 1}),
+    ("cinestill", "CineStill 800T", "8:800", {"shadows": {"color": "blue-cyan", "strength": 1}, "highlights": {"color": "orange", "strength": 1}, "blacks": -1}),
 ]
 
 
@@ -157,7 +159,7 @@ def effective_hud(slot_idx_0: int, item: dict) -> str:
 def build_default_presets():
     """Return list of 8 slot dicts using curated film recipes."""
     slots = []
-    for key, title, extra in DEFAULT_FILM_PRESETS:
+    for key, title, hud_tag, extra in DEFAULT_FILM_PRESETS:
         if key in CUSTOM_RECIPES:
             lk = CUSTOM_RECIPES[key]
         elif looks_library is not None and key in looks_library.LOOKS:
@@ -170,42 +172,135 @@ def build_default_presets():
             "art": True,
             "hue": list(lk["hue"]),
             "light": list(lk["light"]),
-            "sat_native": [int(s * 200) for s in lk["sat"]],
+            "sat_native": [min(int(s * 200), 50) for s in lk["sat"]],
         }
         for opt in ("shadows", "highlights", "blacks", "whites", "matrix"):
             if opt in lk:
                 rec[opt] = copy.deepcopy(lk[opt])
-        rec.update(copy.deepcopy(extra))
-        slots.append({"name": title, "hud": "", "source": "内置胶片预设", "path": None, "recipe": rec})
+        for k_ex, v_ex in extra.items():
+            if v_ex is None:
+                rec.pop(k_ex, None)
+            else:
+                rec[k_ex] = copy.deepcopy(v_ex)
+        slots.append({"name": title, "hud": hud_tag, "source": "内置胶片预设", "path": None, "recipe": rec})
     return slots
 
 
+def _recipe_to_em13_slot(disp_name: str, rec: dict) -> dict:
+    """Convert a normalized Quasi-LUT recipe into an EM13LUTP slot with exact row-sum=1024 CCM."""
+    eff = quasi_lut.effective_recipe(rec)
+    if "matrix_q10" in eff:
+        ccm_q10 = cp.quantize_ccm_q10(
+            [v / 1024.0 for v in eff["matrix_q10"]]
+        )
+    elif "matrix" in eff:
+        ccm_q10 = cp.quantize_ccm_q10(eff["matrix"])
+    else:
+        ccm_q10 = cp.UNITY_Q10
+
+    hue = eff.get("hue", [0] * 12)
+    light = eff.get("light", [0] * 12)
+    sat = eff.get("sat_native", [0] * 12)
+    hsl_q = []
+    for r in range(12):
+        s = quasi_lut.PERM[r]
+        hsl_q.extend([-1000 * int(hue[s]), int(sat[s]), int(quasi_lut.LIGHT_RAW[int(light[s]) + 7])])
+
+    half = quasi_lut._uses_half_split(eff)
+    if "k" in eff:
+        tone_k = tuple(int(x) for x in eff["k"])
+    else:
+        tone_k = tuple(
+            list(quasi_lut._tone_k(eff.get("shadows"), half=half))
+            + list(quasi_lut._tone_k(eff.get("highlights"), half=half))
+        )
+    tone_bw = (
+        int(eff.get("blacks", 0)),
+        int(eff.get("whites", 0)),
+        int(eff.get("tone_balance", 0)),
+        1 if half else 0,
+    )
+    curves = eff.get("curves") or {}
+    cr = tuple(int(v) for v in curves.get("r", cp.IDENTITY_CURVE_12))
+    cg = tuple(int(v) for v in curves.get("g", cp.IDENTITY_CURVE_12))
+    cb = tuple(int(v) for v in curves.get("b", cp.IDENTITY_CURVE_12))
+    cm = tuple(int(v) for v in curves.get("master", cp.IDENTITY_CURVE_10))
+    return {
+        "name": disp_name[:23],
+        "ccm_q10": ccm_q10,
+        "flags": 0x07,
+        "hsl_q": tuple(hsl_q),
+        "tone_k": tone_k,
+        "tone_bw": tone_bw,
+        "curve_r": cr,
+        "curve_g": cg,
+        "curve_b": cb,
+        "curve_m": cm,
+    }
+
+
 def convert_and_export(slots, out_dir: Path, quality: str = "fast", log=print):
-    """Convert any pending LUT files and export QLU40.BIN & QLU41.BIN with CRC32 verification."""
+    """Convert any pending LUT files and export BOTH:
+      - LUT/lut_profiles.bin (+ LUT/LUTPROF.BIN): EM13LUTP v2 pack with Slot 0 Identity Test
+      - QLU40.BIN & QLU41.BIN: QSB4 bank (41808 bytes, synced exact row-sum=1024 CCMs)
+    """
     if not slots:
         raise ValueError("请至少添加 1 个 LUT（最多 8 个）")
     if len(slots) > 8:
         raise ValueError("最多只支持 8 个 LUT 槽位")
 
     profiles = []
+    em13_slots = [cp.make_identity_slot()]
     for idx, item in enumerate(slots, 1):
         disp_name = sanitize_sd_name(item["name"]) or f"LUT {idx}"
         hud_tag = effective_hud(idx - 1, item)
         if item.get("recipe") is not None:
             rec = copy.deepcopy(item["recipe"])
-            log(f"[{idx}/{len(slots)}] 使用已就绪配方: {disp_name} (HUD: {hud_tag})")
+            rec["modes"] = list(quasi_lut.DEFAULT_MODES)
+            if "sat_native" in rec:
+                rec["sat_native"] = [min(int(v), 50) for v in rec["sat_native"]]
+            if any(rec.get(k_opt) for k_opt in ("shadows", "highlights", "k")):
+                rec.pop("curves", None)
+            em_slot = _recipe_to_em13_slot(disp_name, rec)
+            rec["matrix_q10"] = list(em_slot["ccm_q10"])
+            log(f"[{idx}/{len(slots)}] 使用已就绪配方: {disp_name} (HUD: {hud_tag}, 行和=1024)")
         else:
             lp = Path(item["path"])
             if not lp.is_file():
                 raise FileNotFoundError(f"找不到文件: {lp}")
-            log(f"[{idx}/{len(slots)}] 正在拟合 {lp.name} (质量={quality})...")
-            grade = quasi_fit.load_grade(str(lp))
-            res = quasi_fit.fit(grade, level="full", quality=quality)
-            rec = dict(res["recipe"])
-            log(f"    -> 完成拟合，名称={disp_name}，HUD={hud_tag}")
-        # If user set an independent 5-char HUD tag (e.g. 1:CLA / -6GD-), pack "HUD|Name" (<=18B):
-        # camera firmware stops at 5 valid chars (before '|') while re-opening recovers both!
-        # For <5-char HUD tags (e.g. 1:AA), store exact hud_tag so camera displays exact 4 chars.
+            if lp.suffix.lower() == ".cube":
+                log(f"[{idx}/{len(slots)}] 线性光无偏绿拟合 {lp.name} ...")
+                cube = cp.CubeLUT.load(lp)
+                em_slot = cp.fit_cube_to_slot(cube, disp_name)
+                rec = {
+                    "name": disp_name,
+                    "modes": list(quasi_lut.DEFAULT_MODES),
+                    "art": True,
+                    "hue": [0] * 12,
+                    "light": [0] * 12,
+                    "sat_native": [0] * 12,
+                    "matrix_q10": list(em_slot["ccm_q10"]),
+                    "curves": {
+                        "r": list(em_slot["curve_r"]),
+                        "g": list(em_slot["curve_g"]),
+                        "b": list(em_slot["curve_b"]),
+                        # Master MUST stay linear identity because r/g/b already carry the full tone curve!
+                        "master": list(cp.IDENTITY_CURVE_10),
+                    },
+                }
+            else:
+                log(f"[{idx}/{len(slots)}] 正在拟合 {lp.name} (质量={quality})...")
+                grade = quasi_fit.load_grade(str(lp))
+                res = quasi_fit.fit(grade, level="full", quality=quality)
+                rec = dict(res["recipe"])
+                rec["modes"] = list(quasi_lut.DEFAULT_MODES)
+                if "sat_native" in rec:
+                    rec["sat_native"] = [min(int(v), 50) for v in rec["sat_native"]]
+                em_slot = _recipe_to_em13_slot(disp_name, rec)
+                rec["matrix_q10"] = list(em_slot["ccm_q10"])
+            log(f"    -> 完成拟合，名称={disp_name}，HUD={hud_tag}，CCM行和=1024")
+        em13_slots.append(em_slot)
+
         custom_hud = format_custom_hud(idx - 1, item.get("hud", ""))
         if custom_hud and len(custom_hud) == 5 and disp_name and disp_name != custom_hud:
             rec["name"] = f"{custom_hud}|{disp_name}"[:18]
@@ -215,19 +310,30 @@ def convert_and_export(slots, out_dir: Path, quality: str = "fast", log=print):
             rec["name"] = disp_name
         profiles.append(rec)
 
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Export SD:/LUT/lut_profiles.bin (+ FAT32 8.3 alias LUTPROF.BIN)
+    prof_bytes = cp.pack_profiles_bin(em13_slots, clear_native_hsl=True)
+    prof_dec = cp.unpack_profiles_bin(prof_bytes)
+    lut_dir = out_dir / "LUT"
+    lut_dir.mkdir(parents=True, exist_ok=True)
+    (lut_dir / "lut_profiles.bin").write_bytes(prof_bytes)
+    (lut_dir / "LUTPROF.BIN").write_bytes(prof_bytes)
+
+    # 2. Export QSB4 QLU40.BIN & QLU41.BIN
     cfg = quasi_lut.normalise({"profiles": profiles, "default": {"on": False, "profile": 1}}, allow_empty=True)
     bank_bytes = quasi_bank_v4.encode(cfg, 1)
     decoded = quasi_bank_v4.decode(bank_bytes)
     assert len(bank_bytes) == 41808, f"Unexpected size: {len(bank_bytes)}"
-
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     for fn in ("QLU40.BIN", "QLU41.BIN"):
         (out_dir / fn).write_bytes(bank_bytes)
 
-    log(f"导出成功! 文件大小={len(bank_bytes)} 字节, CRC32={decoded['crc32']}, 共 {len(profiles)} 个 LUT")
-    log(f"  -> {out_dir / 'QLU40.BIN'}")
-    log(f"  -> {out_dir / 'QLU41.BIN'}")
+    decoded["profiles_crc32"] = prof_dec["crc32"]
+    decoded["profiles_slots"] = prof_dec["slot_count"]
+    log(f"导出成功! LUT/lut_profiles.bin={len(prof_bytes)}B (含 Identity Test 共 {prof_dec['slot_count']} 槽, CRC32={prof_dec['crc32']})")
+    log(f"  -> {lut_dir / 'lut_profiles.bin'}")
+    log(f"  -> {out_dir / 'QLU40.BIN'} & QLU41.BIN ({len(bank_bytes)}B, CRC32={decoded['crc32']})")
     return decoded
 
 
@@ -283,7 +389,7 @@ def launch_gui():
     from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
-    root.title("E-M1 Mark III 自定义 LUT 转换与外挂名称工具 (QSB4)")
+    root.title("E-M1 Mark III 实时 LUT 转换工具 v5 (线性光无偏绿 + LUT V2/QSB4)")
     root.geometry("820x600")
     root.minsize(760, 540)
 
@@ -537,11 +643,12 @@ def launch_gui():
                 dec = convert_and_export(snapshot, Path(out_dir), quality=q, log=append_log)
                 root.after(0, lambda: messagebox.showinfo(
                     "导出成功",
-                    f"已生成 QLU40.BIN 和 QLU41.BIN！\n\n"
+                    f"已生成 LUT/lut_profiles.bin 及 QLU40.BIN / QLU41.BIN！\n\n"
                     f"输出目录: {out_dir}\n"
-                    f"LUT 数量: {len(snapshot)} 个\n"
-                    f"CRC32 校验: {dec['crc32']} (通过)\n\n"
-                    f"请确保两个文件位于 SD 卡根目录即可生效。"
+                    f"LUT 数量: Identity Test + {len(snapshot)} 个预设\n"
+                    f"lut_profiles.bin CRC32: {dec['profiles_crc32']} (通过)\n"
+                    f"QLU40.BIN CRC32: {dec['crc32']} (通过)\n\n"
+                    f"直接复制到 SD 卡根目录即可零刷机生效。"
                 ))
             except Exception as e:
                 append_log("错误: " + traceback.format_exc())
