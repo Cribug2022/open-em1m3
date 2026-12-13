@@ -1,25 +1,48 @@
-# Olympus E-M1 Mark III (E139) Custom Firmware & Quasi-LUT Toolkit
+# Olympus E-M1 Mark III (E139) 第三方固件 & 实时胶片 LUT 工具箱
 
 > [!WARNING]
-> **Disclaimer / 免责声明**: Flashing unofficial firmware carries inherent risk (including bricking the camera). All firmware patches and tools in this repository are provided as-is for educational and research purposes — flash at your own risk. Please read [SAFETY_RULES.md](SAFETY_RULES.md) before modifying or flashing any firmware.
+> **免责声明**：刷写第三方固件存在一定风险（如中途断电、SD 卡异常等可能导致变砖）。本项目所有固件补丁与工具仅供学习与研究交流使用，刷机风险自负。修改或刷机前请务必阅读 [SAFETY_RULES.md](SAFETY_RULES.md)。
 
-![E-M1 Mark III 8-Film Quasi-LUT Preview](docs/E139_LUT_9Grid_Public_Preview.jpg)
+> [!TIP]
+> **开源自由使用声明**：本项目完全开源，**欢迎大家随便拿去改、随便二次开发、随便分发**，希望能帮到更多喜欢奥林巴斯 E-M1 Mark III 的摄友！
 
-## Highlights (Release `v1.6.1-lut`)
-
-- **Real-Hardware Verified Firmware (`E1399999_EXP_FASTNAME.BIN`)**:
-  - Based on proven `E1399999_EXP` (stock v1.6) with a surgical 30-byte fix (`tools/patch_exp_instant_hud.py`) so the **bottom-right LUT name updates immediately** when switching via dial or D-pad.
-- **Curated 8-Film SD Card LUT Pack (`QLU40.BIN` / `QLU41.BIN`)**:
-  - Distinct 5-char HUD badges: `1:CC` (Classic Chrome), `2:CN` (Classic Neg), `3:RGN` (Ricoh Neg), `4:RGP` (Ricoh Pos), `5:P40` (Portra 400), `6:GLD` (Gold 200), `7:K64` (Kodachrome 64), `8:800` (CineStill 800T).
-  - Exact Q2.10 neutral-gray-constrained 3×3 CCMs (row sum = `1024`, zero green tint), capped `sat_native <= +50` (zero white-highlight neon fringes), and full Picture Mode coverage (`0..11`, including **`i-Enhance (7)`** and **`Custom (6)`**).
-- **Windows Desktop Tools (in GitHub Releases)**:
-  - **`E139_LUT_Tool_v5.exe`**: Convert arbitrary `.cube` (3D & 1D+3D Shaper) and Lightroom `.xmp` presets into `QLU40.BIN` / `QLU41.BIN` with zero double-S-curve and neutral-gray protection.
-  - **`E139_LUT_Simulator.exe`**: Real-time TruePic IX LUT previewer & Color-Bug Auditor (Single Live-View with bottom-right HUD badge, Split Before/After slider, 3×3 Grid Compare, RGB histogram).
-- **Anti-Brick Safety Gate (`tools/fw_safety_gate.py`)**: Static MN10300 disassembly, task-stack isolation (`UI_IN` / `osd1_flip`), native FS ABI check, and `om-emu` verification.
+![E-M1 Mark III 8 档胶片 LUT 预览](docs/E139_LUT_9Grid_Public_Preview.jpg)
 
 ---
 
-## Original Build & Test Guide
+## 核心功能亮点（Release `v1.6.1-lut`）
+
+- **真机验证固件（`E1399999_EXP_FASTNAME.BIN`）**：
+  - 基于真机稳定版 `E1399999_EXP`（原厂 v1.6）进行 30 字节外科手术式修复（[patch_exp_instant_hud.py](tools/patch_exp_instant_hud.py)），彻底解决**拨盘切换 LUT 时画面已变色但右下角名称延迟不刷新**的问题。
+- **精选 8 档胶片 SD 卡 LUT 包（`QLU40.BIN` / `QLU41.BIN`）**：
+  - 右下角不撞名短码：`1:CC`（Classic Chrome）、`2:CN`（Classic Neg）、`3:RGN`（Ricoh Neg）、`4:RGP`（Ricoh Pos）、`5:P40`（Portra 400）、`6:GLD`（Gold 200）、`7:K64`（Kodachrome 64）、`8:800`（CineStill 800T）。
+  - 全部 3×3 CCM 矩阵三行之和精确锁死 `1024`（彻底消除偏绿）、限制正值 `sat_native <= +50`（彻底消除白边荧光色晕）、覆盖 `0..11` 全部常规影像风格（含 **`i-Enhance (7)`** 与 **`Custom (6)`**）。
+- **Windows 桌面配套工具（见 GitHub Releases）**：
+  - **`E139_LUT_Tool_v5.exe`**：支持将任意 3D / 1D+3D Shaper `.cube` 与 Lightroom `.xmp` 转为 `QLU40.BIN` / `QLU41.BIN`，内置去双 S 曲线叠乘、防偏绿与高光防荧光边保护。
+  - **`E139_LUT_Simulator.exe`**：TruePic IX 实时 LUT 显示模拟器 & 色彩体检仪（支持单图取景+模拟机身右下角徽章、左右分屏对比、9 宫格全景对比、实时 RGB 直方图与自动色彩排错）。
+- **本地防变砖安全门禁（[fw_safety_gate.py](tools/fw_safety_gate.py)）**：MN10300 静态反汇编审计、小栈任务隔离检测（`UI_IN` / `osd1_flip`）、原生文件系统 ABI 帧校验与 `om-emu` 自动化回归测试。
+
+---
+
+## 致谢（感谢上游开源项目与社区先驱）
+
+本项目完全站在奥林巴斯 / OM System 开源逆向与固件社区巨人的肩膀上完成，在此向以下上游开源项目与作者致以最诚挚的感谢（排名不分先后）：
+
+- **[dfeldt91-blip/E-M1-Miii](https://github.com/dfeldt91-blip/E-M1-Miii)**：提供了 E-M1 Mark III (`E139 v1.6`) 核心固件构建框架、XPAN 65:24、自动 ISO 64、全镜头景深合成等优秀补丁及 MN10300 工具链；
+- **[azqeurio/om-c-firmware](https://github.com/azqeurio/om-c-firmware)**：提供了 Quasi-LUT（QSB4）核心色彩注入架构、`quasi_camera` / `quasi_fit` TruePic IX 色彩管线建模、松下徕卡物理光圈环与 5GHz Wi-Fi 等深度研究；
+- **[flatpanda/om-emu](https://github.com/flatpanda/om-emu)**：提供了开源 MN10300 / uITRON 奥林巴斯相机固件模拟器，让绝大多数改动得以在离线沙盒中安全验证；
+- **[androidfanman/caduceus-om3](https://github.com/androidfanman/caduceus-om3)** 与 **[cakelesscoder/caduceus-ep7](https://github.com/cakelesscoder/caduceus-ep7)**：Quasi-LUT 机内色彩与色调曲线注入方案的开创性设计来源；
+- 以及所有在奥林巴斯 / OM System 固件逆向分析社区（`oly_fw_analysis` 等）无私分享文档与成果的开发者们！
+
+---
+
+## 许可协议
+
+本项目采用 MIT 开源协议（见 [LICENSE](LICENSE)）——**随便改、随便用、欢迎二次创作与分享**。
+
+---
+
+## 开发者构建与测试参考（Original Build & Test Guide）
 
 Third-party firmware for the Olympus/OM System **E-M1 Mark III** (model code **E139**,
 stock v1.6), produced by patching a stock image.  The build is deterministic: same
