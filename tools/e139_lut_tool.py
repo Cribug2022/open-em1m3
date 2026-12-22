@@ -1,14 +1,26 @@
 #!/usr/bin/env python3
-"""E-M1 Mark III 便携式自定义 LUT 转换与外挂名称工具 (单文件 EXE 源码).
-
-支持:
-  - 导入 .cube / .xmp / .lrtemplate 调色文件 (最多 8 个槽位)
-  - 打开并编辑现有 SD 卡 QLU40.BIN / QLU41.BIN
-  - 一键载入精选 8 套胶片预设
-  - 自定义每个槽位的 SD 外挂名称，并实时预览相机取景器/屏幕 HUD 显示效果
-  - 一键导出 QLU40.BIN & QLU41.BIN (QSB4, 41808 字节, 自动 CRC32 校验)
-"""
+"""Bilingual Olympus E-M1 LUT converter, based on E139 LUT Tool v5."""
 import copy
+
+LANG = "de"
+
+
+class LocalText(str):
+    def __new__(cls, de, en):
+        value = super().__new__(cls, de if LANG == "de" else en)
+        value.de, value.en = de, en
+        return value
+
+    def __reduce__(self):
+        return (LocalText, (self.de, self.en))
+
+    def current(self):
+        return self.de if LANG == "de" else self.en
+
+
+def tr(de, en):
+    return LocalText(de, en)
+
 import os
 import struct
 import sys
@@ -108,9 +120,9 @@ DEFAULT_FILM_PRESETS = [
 
 
 def sanitize_sd_name(raw: str) -> str:
-    """Keep printable ASCII up to 19 chars (QSB4 NAMES slot is 20 bytes incl. NUL)."""
+    """Keep printable ASCII up to 18 chars (QSB4 NAMES slot is 20 bytes incl. NUL)."""
     cleaned = "".join(ch for ch in raw if 0x20 <= ord(ch) <= 0x7E).strip()
-    return cleaned[:19]
+    return cleaned[:18]
 
 
 def preview_hud_tag(slot_idx_0: int, sd_name: str) -> str:
@@ -182,7 +194,7 @@ def build_default_presets():
                 rec.pop(k_ex, None)
             else:
                 rec[k_ex] = copy.deepcopy(v_ex)
-        slots.append({"name": title, "hud": hud_tag, "source": "内置胶片预设", "path": None, "recipe": rec})
+        slots.append({"name": title, "hud": hud_tag, "source": tr('Integrierte Filmprofile', 'Built-in film presets'), "path": None, "recipe": rec})
     return slots
 
 
@@ -245,9 +257,9 @@ def convert_and_export(slots, out_dir: Path, quality: str = "fast", log=print):
       - QLU40.BIN & QLU41.BIN: QSB4 bank (41808 bytes, synced exact row-sum=1024 CCMs)
     """
     if not slots:
-        raise ValueError("请至少添加 1 个 LUT（最多 8 个）")
+        raise ValueError(tr('Bitte mindestens eine LUT hinzufügen (maximal acht).', 'Add at least one LUT (maximum eight).'))
     if len(slots) > 8:
-        raise ValueError("最多只支持 8 个 LUT 槽位")
+        raise ValueError(tr('Es werden maximal acht LUT-Slots unterstützt.', 'Up to eight LUT slots are supported.'))
 
     profiles = []
     em13_slots = [cp.make_identity_slot()]
@@ -263,13 +275,13 @@ def convert_and_export(slots, out_dir: Path, quality: str = "fast", log=print):
                 rec.pop("curves", None)
             em_slot = _recipe_to_em13_slot(disp_name, rec)
             rec["matrix_q10"] = list(em_slot["ccm_q10"])
-            log(f"[{idx}/{len(slots)}] 使用已就绪配方: {disp_name} (HUD: {hud_tag}, 行和=1024)")
+            log(tr(f'[{idx}/{len(slots)}] Vorhandenes Profil: {disp_name} (HUD: {hud_tag}, Zeilensumme=1024)', f'[{idx}/{len(slots)}] Existing profile: {disp_name} (HUD: {hud_tag}, row sum=1024)'))
         else:
             lp = Path(item["path"])
             if not lp.is_file():
-                raise FileNotFoundError(f"找不到文件: {lp}")
+                raise FileNotFoundError(tr(f'Datei nicht gefunden: {lp}', f'File not found: {lp}'))
             if lp.suffix.lower() == ".cube":
-                log(f"[{idx}/{len(slots)}] 线性光无偏绿拟合 {lp.name} ...")
+                log(tr(f'[{idx}/{len(slots)}] Anpassung in linearem RGB: {lp.name} ...', f'[{idx}/{len(slots)}] Fitting in linear RGB: {lp.name} ...'))
                 cube = cp.CubeLUT.load(lp)
                 em_slot = cp.fit_cube_to_slot(cube, disp_name)
                 rec = {
@@ -289,7 +301,9 @@ def convert_and_export(slots, out_dir: Path, quality: str = "fast", log=print):
                     },
                 }
             else:
-                log(f"[{idx}/{len(slots)}] 正在拟合 {lp.name} (质量={quality})...")
+                log(tr(f'[{idx}/{len(slots)}] Passe {lp.name} an (Qualität={quality}) ...', f'[{idx}/{len(slots)}] Fitting {lp.name} (quality={quality}) ...'))
+                # Explicit import: PyInstaller must collect the optimizer used by quasi_fit_v7.
+                import scipy.optimize
                 grade = quasi_fit.load_grade(str(lp))
                 res = quasi_fit.fit(grade, level="full", quality=quality)
                 rec = dict(res["recipe"])
@@ -298,7 +312,7 @@ def convert_and_export(slots, out_dir: Path, quality: str = "fast", log=print):
                     rec["sat_native"] = [min(int(v), 50) for v in rec["sat_native"]]
                 em_slot = _recipe_to_em13_slot(disp_name, rec)
                 rec["matrix_q10"] = list(em_slot["ccm_q10"])
-            log(f"    -> 完成拟合，名称={disp_name}，HUD={hud_tag}，CCM行和=1024")
+            log(tr(f'    -> Fertig: {disp_name}, HUD={hud_tag}, CCM-Zeilensumme=1024', f'    -> Done: {disp_name}, HUD={hud_tag}, CCM row sum=1024'))
         em13_slots.append(em_slot)
 
         custom_hud = format_custom_hud(idx - 1, item.get("hud", ""))
@@ -331,7 +345,7 @@ def convert_and_export(slots, out_dir: Path, quality: str = "fast", log=print):
 
     decoded["profiles_crc32"] = prof_dec["crc32"]
     decoded["profiles_slots"] = prof_dec["slot_count"]
-    log(f"导出成功! LUT/lut_profiles.bin={len(prof_bytes)}B (含 Identity Test 共 {prof_dec['slot_count']} 槽, CRC32={prof_dec['crc32']})")
+    log(tr(f"Export erfolgreich! LUT/lut_profiles.bin={len(prof_bytes)} B (inkl. Identity Test: {prof_dec['slot_count']} Slots, CRC32={prof_dec['crc32']})", f"Export successful! LUT/lut_profiles.bin={len(prof_bytes)} B (including Identity Test: {prof_dec['slot_count']} slots, CRC32={prof_dec['crc32']})"))
     log(f"  -> {lut_dir / 'lut_profiles.bin'}")
     log(f"  -> {out_dir / 'QLU40.BIN'} & QLU41.BIN ({len(bank_bytes)}B, CRC32={decoded['crc32']})")
     return decoded
@@ -389,9 +403,10 @@ def launch_gui():
     from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
-    root.title("E-M1 Mark III 实时 LUT 转换工具 v5 (线性光无偏绿 + LUT V2/QSB4)")
-    root.geometry("820x600")
-    root.minsize(760, 540)
+    window_title = tr('Olympus E-M1 LUT-Konverter v5 – Deutsch / English', 'Olympus E-M1 LUT Converter v5 – Deutsch / English')
+    root.title(window_title.current())
+    root.geometry("1040x660")
+    root.minsize(960, 600)
 
     style = ttk.Style()
     try:
@@ -400,13 +415,48 @@ def launch_gui():
         pass
 
     slots = build_default_presets()
+    translated_widgets = []
+    translated_headings = []
+
+    def widget(factory, parent, **kwargs):
+        caption = kwargs.get("text")
+        if isinstance(caption, LocalText):
+            kwargs["text"] = caption.current()
+        control = factory(parent, **kwargs)
+        if isinstance(caption, LocalText):
+            translated_widgets.append((control, caption))
+        return control
+
+    def heading(column, caption):
+        tree.heading(column, text=caption.current())
+        translated_headings.append((column, caption))
+
+    def source_text(item):
+        source = item["source"]
+        return source.current() if isinstance(source, LocalText) else source
+
+    def switch_language(_event=None):
+        global LANG
+        LANG = "de" if language_var.get() == "Deutsch" else "en"
+        root.title(window_title.current())
+        for control, caption in translated_widgets:
+            control.configure(text=caption.current())
+        for column, caption in translated_headings:
+            tree.heading(column, text=caption.current())
+        refresh_tree(get_sel_index())
 
     # Top toolbar
     top = ttk.Frame(root, padding=(10, 8))
     top.pack(fill=tk.X)
 
-    ttk.Label(top, text="奥林巴斯 E-M1 Mark III 定制固件 LUT 打包工具 (支持 .cube / .xmp / .lrtemplate / QLU40.BIN)",
-              font=("Microsoft YaHei UI", 10, "bold")).pack(side=tk.LEFT)
+    widget(ttk.Label, top, text=tr('Olympus E-M1 LUT-Konverter (.cube / .xmp / .lrtemplate / QLU40.BIN)', 'Olympus E-M1 LUT converter (.cube / .xmp / .lrtemplate / QLU40.BIN)'),
+              font=("Segoe UI", 10, "bold")).pack(side=tk.LEFT)
+
+    language_var = tk.StringVar(value="Deutsch" if LANG == "de" else "English")
+    language_box = ttk.Combobox(top, state="readonly", width=12, textvariable=language_var,
+                                values=("Deutsch", "English"))
+    language_box.pack(side=tk.RIGHT)
+    language_box.bind("<<ComboboxSelected>>", switch_language)
 
     # Action buttons
     btns = ttk.Frame(root, padding=(10, 4))
@@ -418,14 +468,14 @@ def launch_gui():
 
     cols = ("slot", "name", "hud", "source")
     tree = ttk.Treeview(mid, columns=cols, show="headings", height=9, selectmode="browse")
-    tree.heading("slot", text="槽位")
-    tree.heading("name", text="SD 外挂名称 (英文/数字, <=19字符)")
-    tree.heading("hud", text="相机 HUD 实显预览")
-    tree.heading("source", text="来源文件 / 预设")
+    heading("slot", tr('Slot', 'Slot'))
+    heading("name", tr('Profilname (ASCII, max. 18 Zeichen)', 'Profile name (ASCII, max. 18 chars)'))
+    heading("hud", tr('HUD-Vorschau*', 'HUD preview*'))
+    heading("source", tr('Quelldatei / Profil', 'Source file / preset'))
     tree.column("slot", width=60, anchor="center")
     tree.column("name", width=240, anchor="w")
     tree.column("hud", width=150, anchor="center")
-    tree.column("source", width=310, anchor="w")
+    tree.column("source", width=410, anchor="w")
     tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
     sb = ttk.Scrollbar(mid, orient=tk.VERTICAL, command=tree.yview)
@@ -433,22 +483,22 @@ def launch_gui():
     sb.pack(side=tk.RIGHT, fill=tk.Y)
 
     # Inline editor for selected slot's SD name & custom HUD text
-    edit_fr = ttk.LabelFrame(root, text="外挂名称 & 相机 HUD 显示编辑（保存到 QLU40.BIN，相机屏幕/取景器直接读取）", padding=(10, 6))
+    edit_fr = widget(ttk.LabelFrame, root, text=tr('Profilname und HUD-Kürzel (QLU40.BIN / QLU41.BIN)', 'Profile name and HUD tag (QLU40.BIN / QLU41.BIN)'), padding=(10, 6))
     edit_fr.pack(fill=tk.X, padx=10, pady=4)
 
     name_var = tk.StringVar()
     hud_var = tk.StringVar()
     syncing = [False]
 
-    ttk.Label(edit_fr, text="槽位名称:").pack(side=tk.LEFT)
+    widget(ttk.Label, edit_fr, text=tr('Profilname:', 'Profile name:')).pack(side=tk.LEFT)
     name_entry = ttk.Entry(edit_fr, textvariable=name_var, width=22)
     name_entry.pack(side=tk.LEFT, padx=(4, 12))
 
-    ttk.Label(edit_fr, text="相机 HUD 显示(<=5字):").pack(side=tk.LEFT)
+    widget(ttk.Label, edit_fr, text=tr('HUD (max. 5 Zeichen):', 'HUD (max. 5 chars):')).pack(side=tk.LEFT)
     hud_entry = ttk.Entry(edit_fr, textvariable=hud_var, width=10, font=("Consolas", 10, "bold"))
     hud_entry.pack(side=tk.LEFT, padx=(4, 10))
 
-    ttk.Label(edit_fr, text="支持 0-9 / A-Z / : (如 1:CC、6:GLD，直接填 CC 会自动加槽位号)",
+    widget(ttk.Label, edit_fr, text=tr('* HUD abhängig von Firmware; E-M1 II verwendet feste Kürzel.', '* HUD depends on firmware; E-M1 II uses fixed tags.'),
               foreground="#555555").pack(side=tk.LEFT)
 
     # Export bar
@@ -456,15 +506,15 @@ def launch_gui():
     exp_fr.pack(fill=tk.X)
 
     quality_var = tk.StringVar(value="fast")
-    ttk.Label(exp_fr, text="拟合质量:").pack(side=tk.LEFT)
-    ttk.Radiobutton(exp_fr, text="快速 (推荐)", variable=quality_var, value="fast").pack(side=tk.LEFT, padx=(4, 8))
-    ttk.Radiobutton(exp_fr, text="精细 (较慢)", variable=quality_var, value="normal").pack(side=tk.LEFT, padx=(0, 16))
+    widget(ttk.Label, exp_fr, text=tr('Anpassungsqualität:', 'Fitting quality:')).pack(side=tk.LEFT)
+    widget(ttk.Radiobutton, exp_fr, text=tr('Schnell (empfohlen)', 'Fast (recommended)'), variable=quality_var, value="fast").pack(side=tk.LEFT, padx=(4, 8))
+    widget(ttk.Radiobutton, exp_fr, text=tr('Fein (langsamer)', 'Fine (slower)'), variable=quality_var, value="normal").pack(side=tk.LEFT, padx=(0, 16))
 
-    export_btn = ttk.Button(exp_fr, text="一键生成 QLU40.BIN & QLU41.BIN (导出到 SD 卡)")
+    export_btn = widget(ttk.Button, exp_fr, text=tr('QLU40.BIN und QLU41.BIN exportieren', 'Export QLU40.BIN and QLU41.BIN'))
     export_btn.pack(side=tk.RIGHT)
 
     # Log box
-    log_fr = ttk.LabelFrame(root, text="转换日志", padding=(8, 4))
+    log_fr = widget(ttk.LabelFrame, root, text=tr('Konvertierungsprotokoll', 'Conversion log'), padding=(8, 4))
     log_fr.pack(fill=tk.BOTH, expand=False, padx=10, pady=(2, 10))
     log_txt = tk.Text(log_fr, height=7, state="disabled", font=("Consolas", 9))
     log_txt.pack(fill=tk.BOTH, expand=True)
@@ -488,7 +538,7 @@ def launch_gui():
         for i, item in enumerate(slots):
             nm = sanitize_sd_name(item["name"])
             hud = effective_hud(i, item)
-            tree.insert("", tk.END, iid=str(i), values=(f"槽位 {i + 1}", nm, hud, item["source"]))
+            tree.insert("", tk.END, iid=str(i), values=(tr(f'Slot {i + 1}', f'Slot {i + 1}'), nm, hud, source_text(item)))
         if select_idx is not None and 0 <= select_idx < len(slots):
             tree.selection_set(str(select_idx))
             tree.focus(str(select_idx))
@@ -522,7 +572,7 @@ def launch_gui():
                 hud_var.set(hud)
             finally:
                 syncing[0] = False
-        tree.item(str(idx), values=(f"槽位 {idx + 1}", clean, hud, slots[idx]["source"]))
+        tree.item(str(idx), values=(tr(f'Slot {idx + 1}', f'Slot {idx + 1}'), clean, hud, source_text(slots[idx])))
 
     def on_hud_change(*_args):
         if syncing[0]:
@@ -533,8 +583,8 @@ def launch_gui():
         raw = hud_var.get()
         slots[idx]["hud"] = raw
         hud = effective_hud(idx, slots[idx])
-        # Keep 槽位名称 completely independent (do NOT overwrite name_var!)
-        tree.item(str(idx), values=(f"槽位 {idx + 1}", sanitize_sd_name(slots[idx]["name"]), hud, slots[idx]["source"]))
+        # Keep the profile name completely independent (do NOT overwrite name_var!)
+        tree.item(str(idx), values=(tr(f'Slot {idx + 1}', f'Slot {idx + 1}'), sanitize_sd_name(slots[idx]["name"]), hud, source_text(slots[idx])))
 
     tree.bind("<<TreeviewSelect>>", on_select)
     name_var.trace_add("write", on_name_change)
@@ -542,15 +592,15 @@ def launch_gui():
 
     def add_lut_files():
         if len(slots) >= 8:
-            messagebox.showwarning("槽位已满", "最多只能放 8 个 LUT，请先删除或清空不需要的槽位。")
+            messagebox.showwarning(tr('Alle Slots belegt', 'All slots occupied'), tr('Maximal acht LUTs. Bitte zuerst einen Slot freigeben.', 'Maximum eight LUTs. Free a slot first.'))
             return
         paths = filedialog.askopenfilenames(
-            title="选择 LUT / Lightroom 预设文件",
+            title=tr('LUT / Lightroom-Profil auswählen', 'Select LUT / Lightroom preset'),
             filetypes=[
-                ("支持的所有调色文件", "*.cube *.xmp *.lrtemplate"),
+                (tr('Alle unterstützten Farbprofile', 'All supported color profiles'), "*.cube *.xmp *.lrtemplate"),
                 ("3D LUT (*.cube)", "*.cube"),
-                ("Lightroom 预设 (*.xmp;*.lrtemplate)", "*.xmp *.lrtemplate"),
-                ("所有文件", "*.*"),
+                (tr('Lightroom-Profile (*.xmp; *.lrtemplate)', 'Lightroom presets (*.xmp; *.lrtemplate)'), "*.xmp *.lrtemplate"),
+                (tr('Alle Dateien', 'All files'), "*.*"),
             ],
         )
         if not paths:
@@ -564,12 +614,12 @@ def launch_gui():
             slots.append({"name": nm, "hud": "", "source": lp.name, "path": str(lp), "recipe": None})
             added += 1
         refresh_tree(len(slots) - 1)
-        append_log(f"已添加 {added} 个 LUT 文件（当前共 {len(slots)}/8 个槽位）。")
+        append_log(tr(f'{added} LUT-Dateien hinzugefügt ({len(slots)}/8 Slots belegt).', f'Added {added} LUT files ({len(slots)}/8 slots occupied).'))
 
     def open_existing_bin():
         p = filedialog.askopenfilename(
-            title="打开现有的 QLU40.BIN 或 QLU41.BIN",
-            filetypes=[("Olympus QSB4 LUT 文件", "QLU40.BIN QLU41.BIN *.BIN"), ("所有文件", "*.*")],
+            title=tr('Vorhandene QLU40.BIN oder QLU41.BIN öffnen', 'Open existing QLU40.BIN or QLU41.BIN'),
+            filetypes=[(tr('Olympus QSB4-LUT-Datei', 'Olympus QSB4 LUT file'), "QLU40.BIN QLU41.BIN *.BIN"), (tr('Alle Dateien', 'All files'), "*.*")],
         )
         if not p:
             return
@@ -591,20 +641,20 @@ def launch_gui():
                 slots.append({
                     "name": disp_nm,
                     "hud": custom_hud,
-                    "source": f"已加载: {Path(p).name}",
+                    "source": tr(f'Geladen: {Path(p).name}', f'Loaded: {Path(p).name}'),
                     "path": None,
                     "recipe": copy.deepcopy(prof),
                 })
             refresh_tree(0 if slots else None)
-            append_log(f"已从 {Path(p).name} 加载 {len(slots)} 个 LUT (CRC32={decoded['crc32']})。")
+            append_log(tr(f"{len(slots)} LUTs aus {Path(p).name} geladen (CRC32={decoded['crc32']}).", f"Loaded {len(slots)} LUTs from {Path(p).name} (CRC32={decoded['crc32']})."))
         except Exception as e:
-            messagebox.showerror("打开失败", f"无法解析该 QLU 文件:\n{e}")
+            messagebox.showerror(tr('Öffnen fehlgeschlagen', 'Could not open'), tr(f'QLU-Datei kann nicht gelesen werden:\n{e}', f'Unable to read QLU file:\n{e}'))
 
     def load_defaults():
         slots.clear()
         slots.extend(build_default_presets())
         refresh_tree(0)
-        append_log("已载入默认 8 套胶片预设。")
+        append_log(tr('Acht Standard-Filmprofile geladen.', 'Eight default film presets loaded.'))
 
     def move_slot(delta: int):
         idx = get_sel_index()
@@ -625,13 +675,13 @@ def launch_gui():
     def clear_slots():
         slots.clear()
         refresh_tree(None)
-        append_log("已清空全部槽位。")
+        append_log(tr('Alle Slots geleert.', 'All slots cleared.'))
 
     def do_export():
         if not slots:
-            messagebox.showwarning("无内容", "请先添加至少 1 个 LUT。")
+            messagebox.showwarning(tr('Keine Profile', 'No profiles'), tr('Bitte zuerst mindestens eine LUT hinzufügen.', 'Add at least one LUT first.'))
             return
-        out_dir = filedialog.askdirectory(title="选择输出目录（可直接选 SD 卡根目录）")
+        out_dir = filedialog.askdirectory(title=tr('Ausgabeordner auswählen (auch SD-Karten-Stammordner möglich)', 'Choose output folder (SD card root is supported)'))
         if not out_dir:
             return
         export_btn.configure(state="disabled")
@@ -642,17 +692,17 @@ def launch_gui():
             try:
                 dec = convert_and_export(snapshot, Path(out_dir), quality=q, log=append_log)
                 root.after(0, lambda: messagebox.showinfo(
-                    "导出成功",
-                    f"已生成 LUT/lut_profiles.bin 及 QLU40.BIN / QLU41.BIN！\n\n"
-                    f"输出目录: {out_dir}\n"
-                    f"LUT 数量: Identity Test + {len(snapshot)} 个预设\n"
-                    f"lut_profiles.bin CRC32: {dec['profiles_crc32']} (通过)\n"
-                    f"QLU40.BIN CRC32: {dec['crc32']} (通过)\n\n"
-                    f"直接复制到 SD 卡根目录即可零刷机生效。"
+                    tr('Export erfolgreich', 'Export successful'),
+                    tr(f'LUT/lut_profiles.bin und QLU40.BIN / QLU41.BIN erstellt.\n\n', f'Created LUT/lut_profiles.bin and QLU40.BIN / QLU41.BIN.\n\n') +
+                    tr(f'Ausgabeordner: {out_dir}\n', f'Output folder: {out_dir}\n') +
+                    tr(f'LUTs: Identity Test + {len(snapshot)} Profile\n', f'LUTs: Identity Test + {len(snapshot)} presets\n') +
+                    tr(f"lut_profiles.bin CRC32: {dec['profiles_crc32']} (geprüft)\n", f"lut_profiles.bin CRC32: {dec['profiles_crc32']} (verified)\n") +
+                    tr(f"QLU40.BIN CRC32: {dec['crc32']} (geprüft)\n\n", f"QLU40.BIN CRC32: {dec['crc32']} (verified)\n\n") +
+                    tr(f'Für kompatible Custom-Firmware: QLU40.BIN und QLU41.BIN in den Stammordner der SD-Karte kopieren.', f'For compatible custom firmware: copy QLU40.BIN and QLU41.BIN to the SD card root.')
                 ))
             except Exception as e:
-                append_log("错误: " + traceback.format_exc())
-                root.after(0, lambda: messagebox.showerror("转换失败", str(e)))
+                append_log(tr('Fehler: ', 'Error: ') + traceback.format_exc())
+                root.after(0, lambda error=str(e): messagebox.showerror(tr('Konvertierung fehlgeschlagen', 'Conversion failed'), error))
             finally:
                 root.after(0, lambda: export_btn.configure(state="normal"))
 
@@ -660,16 +710,16 @@ def launch_gui():
 
     export_btn.configure(command=do_export)
 
-    ttk.Button(btns, text="+ 添加 .cube / .xmp", command=add_lut_files).pack(side=tk.LEFT, padx=(0, 6))
-    ttk.Button(btns, text="打开 QLU40.BIN", command=open_existing_bin).pack(side=tk.LEFT, padx=(0, 6))
-    ttk.Button(btns, text="载入默认 8 套胶片", command=load_defaults).pack(side=tk.LEFT, padx=(0, 14))
-    ttk.Button(btns, text="上移", command=lambda: move_slot(-1)).pack(side=tk.LEFT, padx=(0, 4))
-    ttk.Button(btns, text="下移", command=lambda: move_slot(1)).pack(side=tk.LEFT, padx=(0, 4))
-    ttk.Button(btns, text="删除选中", command=remove_slot).pack(side=tk.LEFT, padx=(0, 4))
-    ttk.Button(btns, text="清空", command=clear_slots).pack(side=tk.LEFT)
+    widget(ttk.Button, btns, text=tr('+ LUT / Preset hinzufügen', '+ Add LUT / preset'), command=add_lut_files).pack(side=tk.LEFT, padx=(0, 6))
+    widget(ttk.Button, btns, text=tr('QLU-BIN öffnen', 'Open QLU BIN'), command=open_existing_bin).pack(side=tk.LEFT, padx=(0, 6))
+    widget(ttk.Button, btns, text=tr('8 Filmprofile laden', 'Load 8 film presets'), command=load_defaults).pack(side=tk.LEFT, padx=(0, 14))
+    widget(ttk.Button, btns, text=tr('Nach oben', 'Move up'), command=lambda: move_slot(-1)).pack(side=tk.LEFT, padx=(0, 4))
+    widget(ttk.Button, btns, text=tr('Nach unten', 'Move down'), command=lambda: move_slot(1)).pack(side=tk.LEFT, padx=(0, 4))
+    widget(ttk.Button, btns, text=tr('Entfernen', 'Remove'), command=remove_slot).pack(side=tk.LEFT, padx=(0, 4))
+    widget(ttk.Button, btns, text=tr('Alle leeren', 'Clear all'), command=clear_slots).pack(side=tk.LEFT)
 
     refresh_tree(0)
-    append_log("就绪：已预载 8 套经典胶片配方。可直接修改外挂名称或添加 .cube/.xmp 后导出 QLU40.BIN。")
+    append_log(tr('Bereit. Acht Filmprofile sind vorgeladen. Namen bearbeiten oder eigene LUTs hinzufügen und exportieren.', 'Ready. Eight film presets are loaded. Edit names or add your own LUTs, then export.'))
     root.mainloop()
 
 
@@ -678,4 +728,7 @@ if __name__ == "__main__":
         target = Path(sys.argv[2]) if len(sys.argv) >= 3 else Path("build/exe_selftest")
         run_self_test(target)
     else:
+        if "--english" in sys.argv:
+            LANG = "en"
         launch_gui()
+
